@@ -1,0 +1,1012 @@
+#!/usr/bin/env python3
+"""NVazen 安装器 — Windows 11 OOBE 风格图形界面 (PyQt6)
+
+设计：
+  * 全屏无边框（OOBE 体验），背景 #202020 深色
+  * 左上角圆形返回按钮，右下角主操作按钮（Win11 布局）
+  * 向导式流程：语言 → 连接网络（强制）→ 磁盘 → 配置 → 确认
+    → 安装（实时日志）→ 完成
+安装核心为 /usr/local/bin/nvazen-install（环境变量传参）。
+"""
+
+import os
+import subprocess
+import sys
+
+from PyQt6.QtCore import QLockFile, QProcess, QProcessEnvironment, Qt, QThread, pyqtSignal
+from PyQt6.QtGui import QFont, QIcon, QPixmap
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QComboBox,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QStackedWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+INSTALLER = "/usr/local/bin/nvazen-install"
+PAYLOAD = "/usr/local/share/nvazen/payload"
+
+# Win11 OOBE 配色：深色背景 + 系统蓝
+ACCENT = "#0067C0"
+ACCENT_HOVER = "#1975C5"
+BG = "#202020"
+CARD_BG = "#2b2b2b"
+BORDER = "#3d3d3d"
+TEXT_DIM = "#b3b3b3"
+
+QSS = f"""
+QWidget {{ background: {BG}; color: #ffffff; font-size: 14px; }}
+QMainWindow {{ background: {BG}; }}
+QLabel#title {{ font-size: 26px; font-weight: 600; color: #ffffff; }}
+QLabel#sub {{ color: {TEXT_DIM}; font-size: 14px; }}
+QLabel#steptitle {{ font-size: 22px; font-weight: 600; color: #ffffff; }}
+QLabel#brand {{ font-size: 34px; font-weight: 700; color: #ffffff; }}
+QLabel#field {{ color: {TEXT_DIM}; font-size: 13px; }}
+QFrame#card {{
+    background: {CARD_BG}; border: 1px solid {BORDER}; border-radius: 8px;
+}}
+QFrame#card:hover {{ border: 1px solid #5a5a5a; }}
+QFrame#card[selected="true"] {{ border: 2px solid {ACCENT}; background: #2a313b; }}
+QLabel#cardname {{ font-size: 16px; font-weight: 600; color: #ffffff; }}
+QLabel#cardsub {{ color: {TEXT_DIM}; font-size: 12px; }}
+QPushButton {{
+    background: {CARD_BG}; border: 1px solid {BORDER}; border-radius: 6px;
+    padding: 8px 24px; color: #ffffff; font-size: 14px;
+}}
+QPushButton:hover {{ background: #383838; border-color: #5a5a5a; }}
+QPushButton:disabled {{ color: #6b6b6b; background: #262626; border-color: #333333; }}
+QPushButton#primary {{
+    background: {ACCENT}; border: 1px solid {ACCENT}; color: #ffffff;
+    font-weight: 600; padding: 9px 28px; border-radius: 6px; font-size: 14px;
+}}
+QPushButton#primary:hover {{ background: {ACCENT_HOVER}; border-color: {ACCENT_HOVER}; }}
+QPushButton#primary:disabled {{ background: #333333; border-color: #333333; color: #777777; }}
+QPushButton#back {{
+    background: {CARD_BG}; border: 1px solid {BORDER}; border-radius: 22px;
+    padding: 0px; min-width: 44px; max-width: 44px; min-height: 44px; max-height: 44px;
+    font-size: 22px; color: #ffffff;
+}}
+QPushButton#back:hover {{ background: #3a3a3a; }}
+QPushButton#lang {{
+    background: {CARD_BG}; border: 1px solid {BORDER}; border-radius: 10px;
+    padding: 22px 10px; font-size: 18px; color: #ffffff;
+}}
+QPushButton#lang:hover {{ border: 2px solid {ACCENT}; background: #2a313b; }}
+QLineEdit {{
+    background: #242424; border: 1px solid {BORDER}; border-radius: 6px;
+    padding: 9px 12px; color: #ffffff; selection-background-color: {ACCENT};
+}}
+QLineEdit:focus {{ border: 1px solid {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
+QLineEdit:disabled {{ color: #6b6b6b; background: #1e1e1e; }}
+QRadioButton {{ spacing: 8px; padding: 5px 0; color: #ffffff; }}
+QRadioButton::indicator {{ width: 18px; height: 18px; border-radius: 9px; border: 2px solid #8a8a8a; background: transparent; }}
+QRadioButton::indicator:checked {{ border: 2px solid {ACCENT}; background: {ACCENT}; }}
+QComboBox {{
+    background: #242424; border: 1px solid {BORDER}; border-radius: 6px;
+    padding: 8px 12px; color: #ffffff; min-width: 160px;
+}}
+QComboBox:focus {{ border: 1px solid {ACCENT}; border-bottom: 2px solid {ACCENT}; }}
+QComboBox QAbstractItemView {{
+    background: {CARD_BG}; color: #ffffff; selection-background-color: {ACCENT};
+    border: 1px solid {BORDER}; border-radius: 6px;
+}}
+QListWidget {{
+    background: #242424; border: 1px solid {BORDER}; border-radius: 8px;
+    padding: 6px; outline: none;
+}}
+QListWidget::item {{ padding: 10px 12px; border-radius: 6px; color: #ffffff; }}
+QListWidget::item:hover {{ background: #333333; }}
+QListWidget::item:selected {{ background: {ACCENT}; color: #ffffff; }}
+QLabel#pill[state="ok"]   {{ background: #143d24; color: #6ccb5f; border-radius: 14px; padding: 7px 20px; font-weight: 600; }}
+QLabel#pill[state="err"]  {{ background: #4a1d1d; color: #ff9a9a; border-radius: 14px; padding: 7px 20px; font-weight: 600; }}
+QLabel#pill[state="busy"] {{ background: #2e3540; color: #8ab4f8; border-radius: 14px; padding: 7px 20px; font-weight: 600; }}
+QPlainTextEdit {{
+    background: #181818; border: 1px solid {BORDER}; border-radius: 8px;
+    color: #cccccc; font-family: monospace; font-size: 12px;
+}}
+QProgressBar {{
+    border: none; background: #333333; border-radius: 3px; min-height: 4px;
+    max-height: 4px; text-align: center; color: transparent;
+}}
+QProgressBar::chunk {{ background: {ACCENT}; border-radius: 3px; }}
+QScrollArea {{ border: none; background: transparent; }}
+QScrollArea > QWidget > QWidget {{ background: transparent; }}
+QScrollBar:vertical {{ background: transparent; width: 8px; }}
+QScrollBar::handle:vertical {{ background: #4a4a4a; border-radius: 4px; min-height: 30px; }}
+"""
+
+
+def t(lang: str, zh: str, en: str) -> str:
+    return zh if lang == "zh" else en
+
+
+class NetThread(QThread):
+    """后台执行网络命令（nmcli / ping），避免卡住界面。"""
+
+    result = pyqtSignal(object)
+
+    def __init__(self, fn, *args, parent=None):
+        super().__init__(parent)
+        self.fn = fn
+        self.args = args
+
+    def run(self):
+        self.result.emit(self.fn(*self.args))
+
+
+class DiskCard(QFrame):
+    """磁盘选择卡片（OOBE 风格）。"""
+
+    clicked = pyqtSignal()
+
+    def __init__(self, device: str, size: str, model: str, parent=None):
+        super().__init__(parent)
+        self.device = device
+        self.setProperty("card", True)
+        self.setFixedHeight(64)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(18, 8, 18, 8)
+        name = QLabel(device)
+        name.setProperty("cardname", True)
+        info = QLabel(f"{size}  ·  {model}")
+        info.setProperty("cardsub", True)
+        lay.addWidget(name)
+        lay.addStretch(1)
+        lay.addWidget(info)
+
+    def set_selected(self, selected: bool):
+        self.setProperty("selected", selected)
+        self.style().unpolish(self)
+        self.style().polish(self)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.clicked.emit()
+        super().mouseReleaseEvent(event)
+
+
+class InstallerWindow(QMainWindow):
+    PAGE_LANG, PAGE_NETWORK, PAGE_DISK, PAGE_CONFIG, PAGE_CONFIRM, PAGE_PROGRESS = range(6)
+
+    def __init__(self):
+        super().__init__()
+        self.lang = "en"
+        self.selected_disk = ""
+        self.install_done = False
+        self.network_ok = False
+        self.net_thread: NetThread | None = None
+        self.proc: QProcess | None = None
+        self.wifi_iface = ""
+        self.networks: list[tuple[str, str, str]] = []
+
+        self.setWindowTitle("NVazen Setup")
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint)
+
+        logo = os.path.join(PAYLOAD, "wallpapers", "nvazen11.png")
+        if os.path.exists(logo):
+            self.setWindowIcon(QIcon(logo))
+
+        self.stack = QStackedWidget(self)
+        self.setCentralWidget(self.stack)
+        self.stack.addWidget(self._build_lang_page())
+        self.stack.addWidget(self._build_network_page())
+        self.stack.addWidget(self._build_disk_page())
+        self.stack.addWidget(self._build_config_page())
+        self.stack.addWidget(self._build_confirm_page())
+        self.stack.addWidget(self._build_progress_page())
+        self.stack.setCurrentIndex(self.PAGE_LANG)
+
+        self.showFullScreen()
+
+    # ==================================================================
+    # 后台网络命令封装
+    # ==================================================================
+    @staticmethod
+    def _sh(cmd: list[str], timeout: int = 20):
+        try:
+            return subprocess.run(
+                cmd, capture_output=True, text=True, timeout=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return type("R", (), {"returncode": -1, "stdout": "", "stderr": str(exc)})()
+
+    @staticmethod
+    def _ping_ok() -> bool:
+        for host in ("1.1.1.1", "archlinux.org"):
+            r = InstallerWindow._sh(["ping", "-c", "1", "-W", "2", host], timeout=6)
+            if r.returncode == 0:
+                return True
+        return False
+
+    @staticmethod
+    def _wifi_iface() -> str:
+        r = InstallerWindow._sh(["nmcli", "-t", "-f", "DEVICE,TYPE", "device"], timeout=8)
+        for line in r.stdout.splitlines():
+            if line.endswith(":wifi"):
+                return line.split(":", 1)[0]
+        return ""
+
+    @staticmethod
+    def _scan_wifi(iface: str) -> list[tuple[str, str, str]]:
+        InstallerWindow._sh(["nmcli", "device", "wifi", "rescan", "ifname", iface], timeout=10)
+        r = InstallerWindow._sh(
+            ["nmcli", "-t", "-f", "SSID,SIGNAL,SECURITY", "device", "wifi", "list",
+             "ifname", iface], timeout=20,
+        )
+        nets = []
+        for line in r.stdout.splitlines():
+            parts = line.split(":")
+            if len(parts) >= 2 and parts[0]:
+                ssid = parts[0].replace("\\:", ":")
+                sig = parts[1] if len(parts) > 1 else "?"
+                sec = parts[2] if len(parts) > 2 else ""
+                nets.append((ssid, sig, sec))
+        return nets
+
+    @staticmethod
+    def _connect_wifi(iface: str, ssid: str, pwd: str) -> tuple[bool, str]:
+        cmd = ["nmcli", "device", "wifi", "connect", ssid]
+        if pwd:
+            cmd += ["password", pwd]
+        cmd += ["ifname", iface]
+        r = InstallerWindow._sh(cmd, timeout=30)
+        if r.returncode == 0:
+            return True, ""
+        return False, r.stderr.strip() or r.stdout.strip()
+
+    @staticmethod
+    def _active_ssid() -> str:
+        r = InstallerWindow._sh(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"], timeout=8)
+        for line in r.stdout.splitlines():
+            if line:
+                return line
+        return ""
+
+    # ==================================================================
+    # 页面构建
+    # ==================================================================
+    def _top_bar(self, page: QWidget, back_cb) -> None:
+        bar = QHBoxLayout()
+        btn = QPushButton("‹")
+        btn.setProperty("back", True)
+        btn.setToolTip("Back")
+        btn.clicked.connect(back_cb)
+        bar.addWidget(btn)
+        bar.addStretch(1)
+        page_layout = page.layout()
+        if isinstance(page_layout, QVBoxLayout):
+            page_layout.insertLayout(0, bar)
+
+    def _build_lang_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 48)
+        lay.addStretch(2)
+
+        logo = os.path.join(PAYLOAD, "wallpapers", "nvazen11.png")
+        if os.path.exists(logo):
+            img = QLabel()
+            img.setPixmap(QPixmap(logo).scaled(
+                120, 120, Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ))
+            img.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            lay.addWidget(img)
+            lay.addSpacing(16)
+
+        brand = QLabel("NVazen")
+        brand.setProperty("brand", True)
+        brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lang_title = QLabel("欢迎使用 NVazen Linux 安装器")
+        self.lang_title.setProperty("title", True)
+        self.lang_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lang_sub = QLabel("Welcome to the NVazen Linux setup")
+        self.lang_sub.setProperty("sub", True)
+        self.lang_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(brand)
+        lay.addSpacing(12)
+        lay.addWidget(self.lang_title)
+        lay.addSpacing(4)
+        lay.addWidget(self.lang_sub)
+        lay.addStretch(1)
+
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.btn_en = QPushButton("🇦🇺  English")
+        self.btn_zh = QPushButton("🇨🇳  中文（简体）")
+        for b in (self.btn_en, self.btn_zh):
+            b.setProperty("lang", True)
+            b.setFixedSize(280, 110)
+            row.addWidget(b)
+        row.addStretch(1)
+        lay.addLayout(row)
+        lay.addStretch(3)
+
+        self.btn_en.clicked.connect(lambda: self._choose_lang("en"))
+        self.btn_zh.clicked.connect(lambda: self._choose_lang("zh"))
+        return page
+
+    # ------------------------------------------------------------------
+    # 网络页面（强制：连上网络才能下一步）
+    # ------------------------------------------------------------------
+    def _build_network_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 40)
+        self._top_bar(page, lambda: self.stack.setCurrentIndex(self.PAGE_LANG))
+
+        title = QLabel()
+        title.setProperty("steptitle", True)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.net_title = title
+        sub = QLabel()
+        sub.setProperty("sub", True)
+        sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.net_sub = sub
+        lay.addWidget(title)
+        lay.addSpacing(4)
+        lay.addWidget(sub)
+        lay.addSpacing(14)
+
+        self.net_pill = QLabel()
+        self.net_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(self.net_pill)
+        lay.addSpacing(14)
+
+        self.net_list = QListWidget()
+        self.net_list.itemSelectionChanged.connect(self._net_selection_changed)
+        self.net_list.itemDoubleClicked.connect(self._net_double_clicked)
+        lay.addWidget(self.net_list, 1)
+
+        self.net_pwd_row = QWidget()
+        pwd_lay = QHBoxLayout(self.net_pwd_row)
+        pwd_lay.setContentsMargins(0, 10, 0, 0)
+        self.net_pwd_label = QLabel()
+        self.net_pwd_label.setProperty("field", True)
+        self.net_pwd = QLineEdit()
+        self.net_pwd.setEchoMode(QLineEdit.EchoMode.Password)
+        self.net_pwd.setPlaceholderText("••••••••")
+        self.net_pwd.returnPressed.connect(self._net_connect)
+        pwd_lay.addWidget(self.net_pwd_label)
+        pwd_lay.addWidget(self.net_pwd, 1)
+        self.net_pwd_row.setVisible(False)
+        lay.addWidget(self.net_pwd_row)
+
+        self.net_bar = QProgressBar()
+        self.net_bar.setRange(0, 0)
+        self.net_bar.setVisible(False)
+        lay.addWidget(self.net_bar)
+
+        btn_row = QHBoxLayout()
+        self.net_refresh = QPushButton()
+        self.net_connect = QPushButton()
+        self.net_connect.setProperty("primary", True)
+        btn_row.addWidget(self.net_refresh)
+        btn_row.addStretch(1)
+        btn_row.addWidget(self.net_connect)
+        lay.addLayout(btn_row)
+
+        nav = QHBoxLayout()
+        self.net_next = QPushButton()
+        self.net_next.setProperty("primary", True)
+        self.net_skip = QPushButton()
+        self.net_skip.setVisible(False)
+        nav.addWidget(self.net_skip)
+        nav.addStretch(1)
+        nav.addWidget(self.net_next)
+        lay.addLayout(nav)
+
+        self.net_refresh.clicked.connect(self._net_scan)
+        self.net_connect.clicked.connect(self._net_connect)
+        self.net_next.clicked.connect(self._net_next)
+        self.net_skip.clicked.connect(self._net_skip)
+        return page
+
+    def _build_disk_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 40)
+        self._top_bar(page, lambda: self.stack.setCurrentIndex(self.PAGE_NETWORK))
+
+        title = QLabel()
+        title.setProperty("steptitle", True)
+        self.disk_title = title
+        warn = QLabel()
+        warn.setProperty("sub", True)
+        self.disk_warn = warn
+        lay.addWidget(title)
+        lay.addSpacing(6)
+        lay.addWidget(warn)
+        lay.addSpacing(18)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        container = QWidget()
+        self.disk_grid = QGridLayout(container)
+        self.disk_grid.setSpacing(12)
+        scroll.setWidget(container)
+        lay.addWidget(scroll, 1)
+
+        nav = QHBoxLayout()
+        self.disk_back = QPushButton()
+        self.disk_next = QPushButton()
+        self.disk_next.setProperty("primary", True)
+        nav.addWidget(self.disk_back)
+        nav.addStretch(1)
+        nav.addWidget(self.disk_next)
+        lay.addLayout(nav)
+
+        self.disk_back.clicked.connect(lambda: self.stack.setCurrentIndex(self.PAGE_NETWORK))
+        self.disk_next.clicked.connect(self._disk_next)
+        self.disk_cards: list[DiskCard] = []
+        return page
+
+    def _build_config_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 40)
+        self._top_bar(page, lambda: self.stack.setCurrentIndex(self.PAGE_DISK))
+
+        title = QLabel()
+        title.setProperty("steptitle", True)
+        self.cfg_title = title
+        lay.addWidget(title)
+        lay.addSpacing(16)
+
+        card = QFrame()
+        card.setProperty("card", True)
+        form = QGridLayout(card)
+        form.setContentsMargins(28, 24, 28, 24)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(10)
+
+        self.ed_host = QLineEdit("nvazen")
+        self.ed_user = QLineEdit("nvazen")
+        self.ed_pass = QLineEdit()
+        self.ed_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_pass2 = QLineEdit()
+        self.ed_pass2.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ed_root = QLineEdit()
+        self.ed_root.setEchoMode(QLineEdit.EchoMode.Password)
+
+        self.cb_tz = QComboBox()
+        for tz in ("Australia/Sydney", "Australia/Melbourne", "Australia/Perth",
+                   "Asia/Shanghai", "Asia/Tokyo", "Europe/London",
+                   "America/New_York", "UTC"):
+            self.cb_tz.addItem(tz)
+        self.cb_locale = QComboBox()
+        self.cb_locale.addItems(["en_US.UTF-8", "zh_CN.UTF-8"])
+        self.cb_keymap = QComboBox()
+        self.cb_keymap.addItems(["us", "uk", "de", "fr", "ru", "jp"])
+
+        self.lb_host = QLabel(); self.lb_user = QLabel(); self.lb_pass = QLabel()
+        self.lb_pass2 = QLabel(); self.lb_root = QLabel(); self.lb_fs = QLabel()
+        self.lb_tz = QLabel(); self.lb_locale = QLabel(); self.lb_keymap = QLabel()
+        for lb in (self.lb_host, self.lb_user, self.lb_pass, self.lb_pass2,
+                   self.lb_root, self.lb_fs, self.lb_tz, self.lb_locale,
+                   self.lb_keymap):
+            lb.setProperty("field", True)
+
+        form.addWidget(self.lb_host, 0, 0);   form.addWidget(self.ed_host, 0, 1)
+        form.addWidget(self.lb_user, 1, 0);   form.addWidget(self.ed_user, 1, 1)
+        form.addWidget(self.lb_pass, 2, 0);   form.addWidget(self.ed_pass, 2, 1)
+        form.addWidget(self.lb_pass2, 3, 0);  form.addWidget(self.ed_pass2, 3, 1)
+        form.addWidget(self.lb_root, 4, 0);   form.addWidget(self.ed_root, 4, 1)
+        form.addWidget(self.lb_fs, 5, 0)
+        fs_row = QHBoxLayout()
+        self.rb_ext4 = QRadioButton("ext4")
+        self.rb_btrfs = QRadioButton("btrfs")
+        self.rb_ext4.setChecked(True)
+        fs_group = QButtonGroup(self)
+        fs_group.addButton(self.rb_ext4)
+        fs_group.addButton(self.rb_btrfs)
+        fs_row.addWidget(self.rb_ext4)
+        fs_row.addWidget(self.rb_btrfs)
+        fs_row.addStretch(1)
+        form.addLayout(fs_row, 5, 1)
+        form.addWidget(self.lb_tz, 6, 0);     form.addWidget(self.cb_tz, 6, 1)
+        form.addWidget(self.lb_locale, 7, 0); form.addWidget(self.cb_locale, 7, 1)
+        form.addWidget(self.lb_keymap, 8, 0); form.addWidget(self.cb_keymap, 8, 1)
+        lay.addWidget(card)
+        lay.addStretch(1)
+
+        nav = QHBoxLayout()
+        self.cfg_back = QPushButton()
+        self.cfg_next = QPushButton()
+        self.cfg_next.setProperty("primary", True)
+        nav.addWidget(self.cfg_back)
+        nav.addStretch(1)
+        nav.addWidget(self.cfg_next)
+        lay.addLayout(nav)
+
+        self.cfg_back.clicked.connect(lambda: self.stack.setCurrentIndex(self.PAGE_DISK))
+        self.cfg_next.clicked.connect(self._cfg_next)
+        return page
+
+    def _build_confirm_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 40)
+        self._top_bar(page, lambda: self.stack.setCurrentIndex(self.PAGE_CONFIG))
+
+        title = QLabel()
+        title.setProperty("steptitle", True)
+        self.confirm_title = title
+        lay.addWidget(title)
+        lay.addSpacing(16)
+
+        card = QFrame()
+        card.setProperty("card", True)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(Qt.TextFormat.RichText)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(28, 24, 28, 24)
+        cl.addWidget(self.summary)
+        lay.addWidget(card)
+        lay.addStretch(1)
+
+        nav = QHBoxLayout()
+        self.confirm_back = QPushButton()
+        self.confirm_start = QPushButton()
+        self.confirm_start.setProperty("primary", True)
+        nav.addWidget(self.confirm_back)
+        nav.addStretch(1)
+        nav.addWidget(self.confirm_start)
+        lay.addLayout(nav)
+
+        self.confirm_back.clicked.connect(lambda: self.stack.setCurrentIndex(self.PAGE_CONFIG))
+        self.confirm_start.clicked.connect(self._start_install)
+        return page
+
+    def _build_progress_page(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(48, 36, 48, 40)
+        title = QLabel()
+        title.setProperty("steptitle", True)
+        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.prog_title = title
+        self.prog_sub = QLabel()
+        self.prog_sub.setProperty("sub", True)
+        self.prog_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lay.addWidget(title)
+        lay.addSpacing(6)
+        lay.addWidget(self.prog_sub)
+        lay.addSpacing(28)
+
+        self.bar = QProgressBar()
+        self.bar.setRange(0, 0)  # 不确定进度
+        lay.addWidget(self.bar)
+        lay.addSpacing(18)
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(2000)
+        lay.addWidget(self.log_view, 1)
+
+        nav = QHBoxLayout()
+        self.prog_back = QPushButton()
+        self.prog_reboot = QPushButton()
+        self.prog_reboot.setProperty("primary", True)
+        self.prog_back.setVisible(False)
+        self.prog_reboot.setVisible(False)
+        nav.addWidget(self.prog_back)
+        nav.addStretch(1)
+        nav.addWidget(self.prog_reboot)
+        lay.addLayout(nav)
+
+        self.prog_back.clicked.connect(self._close_after_install)
+        self.prog_reboot.clicked.connect(lambda: subprocess.Popen(["systemctl", "reboot"]))
+        return page
+
+    # ==================================================================
+    # 流程逻辑
+    # ==================================================================
+    def _choose_lang(self, lang: str):
+        self.lang = lang
+        self._retranslate()
+        self._enter_network_page()
+        self.stack.setCurrentIndex(self.PAGE_NETWORK)
+
+    def _retranslate(self):
+        L = self.lang
+        self.lang_title.setText(t(L, "欢迎使用 NVazen Linux 安装器", "Welcome to the NVazen Linux setup"))
+        self.lang_sub.setText(t(L, "选择你的语言以继续", "Choose your language to continue"))
+        self.net_title.setText(t(L, "连接网络", "Let's connect you to a network"))
+        self.net_sub.setText(t(L, "安装需要联网下载系统文件", "You need the internet to install NVazen"))
+        self.net_pwd_label.setText(t(L, "密码", "Password"))
+        self.net_refresh.setText(t(L, "刷新列表", "Refresh"))
+        self.net_connect.setText(t(L, "连接", "Connect"))
+        self.net_skip.setText(t(L, "跳过（离线安装）", "Skip (offline install)"))
+        self.net_next.setText(t(L, "下一步", "Next"))
+        self.disk_title.setText(t(L, "选择安装磁盘", "Select target disk"))
+        self.disk_warn.setText(
+            t(L, "⚠ 所选磁盘的全部数据将被永久清除！", "⚠ ALL data on the selected disk will be erased!")
+        )
+        self.disk_back.setText(t(L, "返回", "Back"))
+        self.disk_next.setText(t(L, "下一步", "Next"))
+        self.cfg_title.setText(t(L, "用户与系统配置", "User & system configuration"))
+        self.lb_host.setText(t(L, "主机名", "Hostname"))
+        self.lb_user.setText(t(L, "用户名", "Username"))
+        self.lb_pass.setText(t(L, "用户密码", "User password"))
+        self.lb_pass2.setText(t(L, "确认密码", "Confirm password"))
+        self.lb_root.setText(t(L, "Root 密码（留空同用户）", "Root password (empty = same as user)"))
+        self.lb_fs.setText(t(L, "文件系统", "Filesystem"))
+        self.lb_tz.setText(t(L, "时区", "Time zone"))
+        self.lb_locale.setText(t(L, "语言区域", "Locale"))
+        self.lb_keymap.setText(t(L, "键盘布局", "Keyboard layout"))
+        self.cfg_back.setText(t(L, "返回", "Back"))
+        self.cfg_next.setText(t(L, "下一步", "Next"))
+        self.confirm_title.setText(t(L, "确认安装", "Confirm installation"))
+        self.confirm_back.setText(t(L, "返回", "Back"))
+        self.confirm_start.setText(t(L, "安装", "Install"))
+        self.prog_title.setText(t(L, "正在安装 NVazen…", "Installing NVazen…"))
+        self.prog_sub.setText(t(L, "这可能需要几分钟，请勿关闭电源", "This may take several minutes. Do not turn off the power."))
+        self.prog_back.setText(t(L, "退出", "Exit"))
+        self.prog_reboot.setText(t(L, "重启", "Reboot"))
+
+    # ------------------------------------------------------------------
+    # 网络逻辑（强制环节）
+    # ------------------------------------------------------------------
+    def _set_pill(self, state: str, text: str):
+        self.net_pill.setProperty("state", state)
+        self.net_pill.setText(text)
+        self.net_pill.style().unpolish(self.net_pill)
+        self.net_pill.style().polish(self.net_pill)
+
+    def _set_net_busy(self, busy: bool):
+        self.net_bar.setVisible(busy)
+        self.net_refresh.setEnabled(not busy)
+        self.net_connect.setEnabled(not busy and self.net_list.currentItem() is not None)
+        self.net_list.setEnabled(not busy)
+        self.net_pwd.setEnabled(not busy)
+
+    def _enter_network_page(self):
+        self.network_ok = False
+        self.net_next.setEnabled(False)
+        self.net_list.clear()
+        self.net_pwd_row.setVisible(False)
+        # 离线安装源存在时允许跳过配网
+        offline = os.path.isdir(os.path.join(PAYLOAD, "..", "offline-repo"))
+        self.net_skip.setVisible(offline)
+        if offline:
+            self.net_sub.setText(t(
+                self.lang,
+                "本 ISO 支持离线安装，无需联网可直接跳过；连网可启用在线更新",
+                "This ISO supports offline installation — skip below, or connect for online updates",
+            ))
+        self._sh(["systemctl", "start", "NetworkManager"], timeout=8)
+        self._set_pill("busy", t(self.lang, "正在检测网络…", "Checking connectivity…"))
+        self._run_net_thread(self._ping_ok, self._on_ping_done)
+
+    def _net_skip(self):
+        self._reload_disks()
+        self.stack.setCurrentIndex(self.PAGE_DISK)
+
+    def _run_net_thread(self, fn, slot, *args):
+        if self.net_thread is not None and self.net_thread.isRunning():
+            self.net_thread.wait(200)
+        self.net_thread = NetThread(fn, *args, parent=self)
+        self.net_thread.result.connect(slot)
+        self.net_thread.start()
+
+    def _on_ping_done(self, ok: bool):
+        if ok:
+            self.network_ok = True
+            ssid = self._active_ssid()
+            self._set_pill("ok", t(self.lang, f"已连接网络：{ssid}", f"Connected: {ssid}"))
+            self.net_next.setEnabled(True)
+        else:
+            self._set_pill("err", t(self.lang, "未连接网络", "Not connected"))
+        self.wifi_iface = self._wifi_iface()
+        self._net_scan()
+
+    def _net_scan(self):
+        if not self.wifi_iface:
+            self.wifi_iface = self._wifi_iface()
+        if not self.wifi_iface:
+            self.net_list.clear()
+            self.net_list.addItem(t(self.lang, "（未找到无线网卡，请插上网线后点「刷新列表」）",
+                                    "(No Wi-Fi adapter found — plug in Ethernet and press Refresh)"))
+            return
+        self._set_net_busy(True)
+        self._set_pill("busy", t(self.lang, "正在扫描 WiFi…", "Scanning Wi-Fi…"))
+        self._run_net_thread(self._scan_wifi, self._on_scan_done, self.wifi_iface)
+
+    def _on_scan_done(self, nets):
+        self.networks = nets or []
+        self.net_list.clear()
+        for ssid, sig, sec in self.networks:
+            lock = "🔒" if sec and sec != "--" else ""
+            self.net_list.addItem(f"{ssid}     {sig}%  {lock}")
+        if not self.networks:
+            self.net_list.addItem(t(self.lang, "（没有找到 WiFi 网络，点「刷新列表」重试）",
+                                    "(No Wi-Fi networks found — press Refresh to retry)"))
+        self._set_net_busy(False)
+        if self.network_ok:
+            self._set_pill("ok", t(self.lang, "已连接网络", "Connected"))
+        else:
+            self._set_pill("err", t(self.lang, "未连接网络，请选择一个 WiFi 或插上网线", "Not connected — pick a Wi-Fi network or use Ethernet"))
+
+    def _net_selection_changed(self):
+        item = self.net_list.currentItem()
+        if item is None:
+            return
+        idx = self.net_list.currentRow()
+        if 0 <= idx < len(self.networks):
+            _, _, sec = self.networks[idx]
+            self.net_pwd_row.setVisible(bool(sec) and sec != "--")
+            self.net_pwd.clear()
+            self.net_connect.setEnabled(True)
+        else:
+            self.net_pwd_row.setVisible(False)
+            self.net_connect.setEnabled(False)
+
+    def _net_double_clicked(self, _item):
+        idx = self.net_list.currentRow()
+        if 0 <= idx < len(self.networks):
+            _, _, sec = self.networks[idx]
+            if sec and sec != "--":
+                self.net_pwd.setFocus()
+            else:
+                self._net_connect()
+
+    def _net_connect(self):
+        idx = self.net_list.currentRow()
+        if not (0 <= idx < len(self.networks)) or not self.wifi_iface:
+            return
+        ssid, _, _ = self.networks[idx]
+        pwd = self.net_pwd.text().strip()
+        self._set_net_busy(True)
+        self._set_pill("busy", t(self.lang, f"正在连接 {ssid}…", f"Connecting to {ssid}…"))
+        self._run_net_thread(self._connect_wifi, self._on_connect_done, self.wifi_iface, ssid, pwd)
+
+    def _on_connect_done(self, result):
+        ok, err = result
+        self._set_net_busy(False)
+        if ok:
+            self._run_net_thread(self._ping_ok, self._on_ping_after_connect)
+        else:
+            msg = err.splitlines()[0] if err else ""
+            self._set_pill("err", t(self.lang, f"连接失败，请检查密码后重试", f"Connection failed — check the password and retry"))
+            self.net_pwd.setFocus()
+
+    def _on_ping_after_connect(self, ok: bool):
+        if ok:
+            self.network_ok = True
+            ssid = self._active_ssid()
+            self._set_pill("ok", t(self.lang, f"已连接网络：{ssid}", f"Connected: {ssid}"))
+            self.net_next.setEnabled(True)
+        else:
+            self._set_pill("err", t(self.lang, "已连上热点但无法上网，请换一个网络", "Connected to the hotspot but no internet — try another network"))
+
+    def _net_next(self):
+        if not self.network_ok:
+            QMessageBox.warning(
+                self, t(self.lang, "提示", "Notice"),
+                t(self.lang, "请先连接网络才能继续安装。", "Please connect to a network to continue."),
+            )
+            return
+        self._reload_disks()
+        self.stack.setCurrentIndex(self.PAGE_DISK)
+
+    # ------------------------------------------------------------------
+    # 磁盘 / 配置 / 确认 / 安装
+    # ------------------------------------------------------------------
+    def _reload_disks(self):
+        for c in self.disk_cards:
+            self.disk_grid.removeWidget(c)
+            c.deleteLater()
+        self.disk_cards.clear()
+        self.selected_disk = ""
+
+        try:
+            out = subprocess.run(
+                ["lsblk", "-dpno", "NAME,SIZE,MODEL"],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+        except Exception:
+            out = ""
+        disks = []
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 2 or not parts[0].startswith("/dev/"):
+                continue
+            device, size = parts[0], parts[1]
+            model = parts[2].strip() if len(parts) > 2 else ""
+            base = device.rsplit("/", 1)[-1]
+            if ("nvme" in base or "mmcblk" in base):
+                if "p" in base and base[-1].isdigit():
+                    continue
+            elif base[-1].isdigit():
+                continue
+            disks.append((device, size, model))
+
+        if not disks:
+            self.disk_warn.setText(
+                t(self.lang, "⚠ 未检测到可安装的磁盘！", "⚠ No installable disk detected!")
+            )
+            return
+
+        for i, (device, size, model) in enumerate(disks):
+            card = DiskCard(device, size, model)
+            card.clicked.connect(lambda c=card: self._pick_disk(c))
+            self.disk_grid.addWidget(card, i // 2, i % 2)
+            self.disk_cards.append(card)
+
+    def _pick_disk(self, card: DiskCard):
+        self.selected_disk = card.device
+        for c in self.disk_cards:
+            c.set_selected(c is card)
+
+    def _disk_next(self):
+        if not self.selected_disk:
+            QMessageBox.warning(
+                self, t(self.lang, "提示", "Notice"),
+                t(self.lang, "请先选择一块磁盘", "Please select a disk first"),
+            )
+            return
+        if not os.path.isdir(PAYLOAD):
+            QMessageBox.warning(
+                self, t(self.lang, "提示", "Notice"),
+                t(self.lang, "ISO 内置资源缺失，无法继续安装。", "Built-in payload missing, cannot continue."),
+            )
+            return
+        self.stack.setCurrentIndex(self.PAGE_CONFIG)
+
+    def _cfg_next(self):
+        L = self.lang
+        host = self.ed_host.text().strip()
+        user = self.ed_user.text().strip()
+        p1 = self.ed_pass.text()
+        p2 = self.ed_pass2.text()
+        rootp = self.ed_root.text()
+        if not host or not user:
+            QMessageBox.warning(self, t(L, "提示", "Notice"),
+                                t(L, "主机名和用户名不能为空", "Hostname and username are required"))
+            return
+        if not p1:
+            QMessageBox.warning(self, t(L, "提示", "Notice"),
+                                t(L, "密码不能为空", "Password is required"))
+            return
+        if p1 != p2:
+            QMessageBox.warning(self, t(L, "提示", "Notice"),
+                                t(L, "两次密码不一致", "Passwords do not match"))
+            return
+        self._host, self._user = host, user
+        self._pass, self._root = p1, rootp or p1
+        self._fs = "btrfs" if self.rb_btrfs.isChecked() else "ext4"
+        self._tz = self.cb_tz.currentText()
+        self._locale = self.cb_locale.currentText()
+        self._keymap = self.cb_keymap.currentText()
+
+        disk_desc = self.selected_disk
+        self.summary.setText(
+            f"<p style='font-size:18px;color:#ffffff'>{t(L, '安装摘要', 'Summary')}</p>"
+            f"<p style='color:#d0d0d0'>"
+            f"{t(L, '磁盘', 'Disk')}: <b>{disk_desc}</b><br>"
+            f"{t(L, '文件系统', 'Filesystem')}: <b>{self._fs}</b><br>"
+            f"{t(L, '主机名', 'Hostname')}: <b>{host}</b><br>"
+            f"{t(L, '用户名', 'Username')}: <b>{user}</b><br>"
+            f"{t(L, '时区', 'Time zone')}: <b>{self._tz}</b><br>"
+            f"{t(L, '语言区域', 'Locale')}: <b>{self._locale}</b><br>"
+            f"</p>"
+            f"<p style='color:#ff8f8f'>{t(L, '开始安装将清空整个磁盘！', 'Starting will erase the entire disk!')}</p>"
+        )
+        self.stack.setCurrentIndex(self.PAGE_CONFIRM)
+
+    def _start_install(self):
+        self.install_done = False
+        self.bar.setRange(0, 0)
+        self.log_view.clear()
+        self.prog_reboot.setVisible(False)
+        self.prog_back.setVisible(False)
+        self.stack.setCurrentIndex(self.PAGE_PROGRESS)
+
+        env = QProcessEnvironment.systemEnvironment()
+        for key, value in {
+            "NV_TARGET_DISK": self.selected_disk,
+            "NV_HOSTNAME": self._host,
+            "NV_USERNAME": self._user,
+            "NV_USER_PASS": self._pass,
+            "NV_ROOT_PASS": self._root,
+            "NV_FS_TYPE": self._fs,
+            "NV_TIMEZONE": self._tz,
+            "NV_LOCALE": self._locale,
+            "NV_KEYMAP": self._keymap,
+            "NV_YES": "1",
+        }.items():
+            env.insert(key, value)
+
+        self.proc = QProcess(self)
+        self.proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
+        self.proc.setProcessEnvironment(env)
+        self.proc.readyReadStandardOutput.connect(self._read_log)
+        self.proc.finished.connect(self._on_finished)
+        self.proc.start(INSTALLER, [])
+
+    def _read_log(self):
+        if self.proc is None:
+            return
+        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        self.log_view.appendPlainText(data.rstrip())
+
+    def _on_finished(self, code: int, _status):
+        L = self.lang
+        self.install_done = True
+        self.bar.setRange(0, 1)
+        self.bar.setValue(1)
+        if code == 0:
+            self.prog_title.setText(t(L, "✅ 安装完成！", "✅ Installation complete!"))
+            self.prog_sub.setText(t(L, "点击「重启」进入你的全新 NVazen", "Click “Reboot” to enter your new NVazen"))
+            self.prog_reboot.setVisible(True)
+            self.prog_back.setVisible(True)
+        else:
+            self.prog_title.setText(t(L, "❌ 安装失败，请查看日志", "❌ Installation failed, see log"))
+            self.prog_sub.setText("")
+            self.prog_back.setText(t(L, "退出", "Exit"))
+            self.prog_back.setVisible(True)
+
+    def _close_after_install(self):
+        self.close()
+
+    # ==================================================================
+    def closeEvent(self, event):
+        if self.install_done:
+            event.accept()
+            return
+        if self.proc is not None and self.proc.state() != QProcess.ProcessState.NotRunning:
+            QMessageBox.information(
+                self, t(self.lang, "安装进行中", "Installation in progress"),
+                t(self.lang, "安装进行中，无法关闭窗口。", "Cannot close while installation is running."),
+            )
+            event.ignore()
+            return
+        answer = QMessageBox.question(
+            self, t(self.lang, "退出安装器", "Exit installer"),
+            t(self.lang, "确定要退出安装器吗？", "Are you sure you want to exit the installer?"),
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            event.accept()
+        else:
+            event.ignore()
+
+
+def main() -> int:
+    app = QApplication(sys.argv)
+    app.setApplicationName("NVazen Setup")
+    app.setFont(QFont("Noto Sans", 10))
+
+    # 单实例保护：autostart / systemd 服务 / zlogin 守护可能同时拉起
+    lock = QLockFile("/tmp/nvazen-gui.lock")
+    lock.setStaleLockTime(0)
+    if not lock.tryLock(100):
+        print("nvazen-gui: 已有实例在运行，退出。")
+        return 0
+
+    app.setStyleSheet(QSS)
+    win = InstallerWindow()
+    win.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

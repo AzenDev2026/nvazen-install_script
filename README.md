@@ -1,24 +1,161 @@
-# NVazen install script
-this repository contains the main script for downloading NVazen Linux  
-detail NVazen releaseID= NV20261011  
-![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)  
-## setup
-the script usually works, but if you have met some problem
-gui problem, solving method is export values to install.sh,such as:
-```bash
-export NV_USER=nvazen NV_USER_PASS=140108 NV_ROOT=azen NV_ROOT_PASS=140108 (and others) /usr/bin/nvazen-install (or other path that stores the script)
+# NVazen Installer
+
+![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
+![Arch Linux](https://img.shields.io/badge/Arch%20Linux-1793D1?logo=archlinux&logoColor=white)
+![UEFI](https://img.shields.io/badge/Boot-UEFI-4B8BBE)
+![License](https://img.shields.io/badge/License-LGPL--2.1-blue)
+
+The official installer for **NVazen Linux** — a lightweight, Windows 11-inspired
+desktop distribution built on Arch Linux.
+
+This repository contains the components that run inside the NVazen live ISO:
+
+| File | Description |
+| --- | --- |
+| `nvazen-install` | Core installation engine (Bash, runs as root) |
+| `nvazen-gui` | Windows 11 OOBE-style graphical front end (Python + PyQt6) |
+| `nvazen-installer.desktop` | KDE autostart entry used by the live ISO |
+
+## Features
+
+- **UEFI only** — GPT layout with a 512 MiB EFI system partition, a 4 GiB swap
+  partition, and a root partition that fills the rest of the disk.
+- **ext4 or btrfs** — btrfs installs use separate `@` / `@home` subvolumes with
+  zstd:3 compression and `noatime`.
+- **Offline-first** — when the ISO ships a bundled pacman repository and payload,
+  the system is installed without any network access. Otherwise the installer
+  falls back to online Arch Linux mirrors (official, Australian, and Chinese).
+- **Azen application suite** — deploys the bundled apps to `/opt/nvazen`,
+  generates desktop entries, icons, launchers, shell profiles, and the
+  `nvazen_update` command-line updater.
+- **Full Plasma layout** — restores the complete KDE Plasma configuration,
+  color schemes, themes, plasmoids, cursors, sounds, and wallpapers.
+- **Random wallpaper** — one of three wallpapers is picked for every installation.
+- **Bilingual wizard** — English and Simplified Chinese, with Wi-Fi setup,
+  disk selection, an installation summary, a live log, and a reboot action.
+- **Guarded upgrades** — pins the kernel, glibc, pacman, and other base packages
+  in `pacman.conf`, so regular updates cannot break the installed system.
+- **Logging** — the full installation transcript is written to
+  `/tmp/nvazen-install.log`.
+
+## How it works
+
+`nvazen-gui` walks the user through the OOBE-style wizard and then exports the
+chosen options as `NV_*` environment variables and runs `nvazen-install`.
+The core engine then:
+
+1. Checks for UEFI boot, a valid target disk, and the built-in payload.
+2. Optionally connects to Wi-Fi through NetworkManager (skipped for offline ISOs).
+3. Partitions and formats the target disk, then mounts the new system on `/mnt`.
+4. Installs the base system with `pacstrap` — from the bundled offline repository
+   when available, otherwise from the fastest reachable Arch mirror.
+5. Deploys the bundled Azen applications to `/opt/nvazen`.
+6. Applies the full Plasma layout and a random wallpaper.
+7. Configures the system inside `arch-chroot` (locale, users, sudo, services,
+   initramfs, GRUB).
+8. Verifies application dependencies and cleans up.
+
+## Requirements
+
+NVazen is installed **from the NVazen live ISO**. Running the installer from a
+normal desktop is not supported: it partitions and formats the selected disk.
+
+The live environment must provide: `bash`, `sgdisk`, `wipefs`, `partprobe`,
+`mkfs.fat`, `mkfs.ext4` / `mkfs.btrfs`, `mkswap`, `pacstrap`, `genfstab`,
+`arch-chroot`, `grub-install`, `grub-mkconfig`, `curl`, `ping`, and `nmcli`.
+The GUI additionally needs Python 3 and PyQt6.
+
+### Expected payload layout
+
+```text
+/usr/local/share/nvazen/
+├── payload/
+│   ├── apps/            # Azen application bundles (deepterminal, azenium, ...)
+│   ├── plasma/          # Plasma config, themes, plasmoids, icons, cursors, sounds
+│   ├── wallpapers/      # new-wave.png, nvazen11.png, ultra.png
+│   └── etc/os-release   # NVazen branding
+└── offline-repo/        # optional pacman repo: nvazen.db + *.pkg.tar.zst
 ```
-all values that can be exported to install.sh
+
+## Usage
+
+### Graphical installer (default on the live ISO)
+
 ```bash
-NV_TARGET_DISK	(your target disk,MUST be correct)  
-NV_USERNAME   
-NV_USER_PASS  
-NV_ROOT_PASS  
-NV_FS_TYPE  (system files type, btrfs/ext4)  
-NV_HOSTNAME  
-NV_YES
+sudo /usr/local/bin/nvazen-gui
 ```
-written in 2026 oct 22  
-main repository click [here](https://github.com/AzenDev2026/AzenDev)  
-personal email zitingliang18@gmail.com  
-official website [here](https://azen.dev)  
+
+The wizard starts automatically in the live session through
+`nvazen-installer.desktop`. Wi-Fi is required unless the ISO contains an offline
+repository, in which case the network step can be skipped.
+
+### Command line
+
+```bash
+sudo NV_TARGET_DISK=/dev/nvme0n1 \
+     NV_USERNAME=nvazen \
+     NV_USER_PASS='change-me' \
+     NV_YES=1 \
+     /usr/local/bin/nvazen-install
+```
+
+Without `NV_YES=1` the installer asks for confirmation. Without `NV_USER_PASS`
+it prompts for the password interactively.
+
+### Environment variables
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NV_TARGET_DISK` | *(required)* | Block device to erase and install to, e.g. `/dev/sda` or `/dev/nvme0n1`. |
+| `NV_HOSTNAME` | `nvazen` | Hostname of the new system. |
+| `NV_USERNAME` | `nvazen` | Primary user account. |
+| `NV_USER_PASS` | *(prompted)* | Password for the user. |
+| `NV_ROOT_PASS` | same as user | Root password. |
+| `NV_FS_TYPE` | `ext4` | `ext4` or `btrfs`. |
+| `NV_TIMEZONE` | `UTC` | Time zone, e.g. `Australia/Sydney`. |
+| `NV_LOCALE` | `en_US.UTF-8` | System locale. |
+| `NV_KEYMAP` | `us` | Console keymap. |
+| `NV_YES` | `0` | Set to `1` to skip the destructive-action confirmation. |
+
+## Integrating into an archiso profile
+
+Copy the files into your archiso profile and register their permissions:
+
+```bash
+PROFILE=/path/to/archiso/profile
+sudo install -Dm755 nvazen-install "$PROFILE/airootfs/usr/local/bin/nvazen-install"
+sudo install -Dm755 nvazen-gui     "$PROFILE/airootfs/usr/local/bin/nvazen-gui"
+sudo install -Dm644 nvazen-installer.desktop \
+     "$PROFILE/airootfs/etc/xdg/autostart/nvazen-installer.desktop"
+```
+
+Then add both binaries to `file_permissions` in `profiledef.sh`:
+
+```bash
+["/usr/local/bin/nvazen-install"]="0:0:755"
+["/usr/local/bin/nvazen-gui"]="0:0:755"
+```
+
+The ISO must also carry the payload (and, optionally, the offline repository)
+described above.
+
+## Safety
+
+⚠️ The installer erases the **entire selected disk**. Double-check the device
+name in the GUI or in `NV_TARGET_DISK` — there is no undo. NVazen currently
+supports UEFI boot only.
+
+## Related repositories
+
+- [nvazen-iso](https://github.com/AzenDev2026/nvazen-iso) — ISO releases and build assets
+- [nvazen-update](https://github.com/AzenDev2026/nvazen-update) — in-system updater
+- [AzenDev](https://github.com/AzenDev2026/AzenDev) — main NVazen / Azen repository
+
+## License
+
+GNU Lesser General Public License v2.1 — see [LICENSE](LICENSE).
+
+---
+
+*NVazen is an independent hobby distribution. Arch Linux and KDE Plasma are
+trademarks of their respective owners.*

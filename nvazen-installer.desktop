@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=NVazen Installer
+Comment=Start NVazen Installation GUI
+Exec=/usr/local/bin/nvazen-gui
+Icon=system-software-install
+Terminal=false
+X-GNOME-Autostart-enabled=true
+OnlyShowIn=KDE;
