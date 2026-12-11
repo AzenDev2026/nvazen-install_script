@@ -10,11 +10,24 @@ desktop distribution built on Arch Linux.
 
 This repository contains the components that run inside the NVazen live ISO:
 
-| File | Description |
-| --- | --- |
-| `nvazen-install` | Core installation engine (Bash, runs as root) |
-| `nvazen-gui` | Windows 11 OOBE-style graphical front end (Python + PyQt6) |
-| `nvazen-installer.desktop` | KDE autostart entry used by the live ISO |
+| File | Edition | Description |
+| --- | --- | --- |
+| `nvazen-install` | Rolling | Core installation engine (Bash, runs as root). Supports the bundled offline payload and online Arch mirrors. |
+| `nvazen-gui` | Rolling | Windows 11 OOBE-style graphical front end (Python + PyQt6). |
+| `nvazen-install-ltsc` | LTSC | Core engine for the LTSC edition (2026.12.12+). Online-only; installs a complete KDE base desktop, not just the Azen apps. |
+| `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically). |
+| `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
+
+## Two editions
+
+| | Rolling | LTSC |
+| --- | --- | --- |
+| Files | `nvazen-install`, `nvazen-gui` | `nvazen-install-ltsc`, `nvazen-gui-ltsc` |
+| Network | Offline payload, or online mirrors as a fallback | **Online only** (probes 6 mirrors, drops stale ones, rotates on failure, retries 3x) |
+| Software | Full NVazen payload + complete Plasma layout | **Complete KDE base desktop** (Plasma, Dolphin, Konsole, Kate, Ark, Gwenview, Okular, kcalc, kio-extras, Firefox, fonts, printing/Bluetooth/audio) + Azen apps |
+| Login manager | SDDM | **Plasma Login** (`plasmalogin`) |
+| Desktop setup | Random wallpaper, full Plasma layout | Current wallpaper, 9 desktop shortcuts, 7 taskbar pins and 7 start-menu favorites, each filtered against what is actually installed |
+| Base | Arch `linux` | Arch `linux-lts` |
 
 ## Features
 
@@ -30,13 +43,44 @@ This repository contains the components that run inside the NVazen live ISO:
   `nvazen_update` command-line updater.
 - **Full Plasma layout** — restores the complete KDE Plasma configuration,
   color schemes, themes, plasmoids, cursors, sounds, and wallpapers.
-- **Random wallpaper** — one of three wallpapers is picked for every installation.
+- **Random wallpaper** — one of three wallpapers is picked for every installation
+  (rolling installer only; the LTSC installer keeps the current wallpaper).
 - **Bilingual wizard** — English and Simplified Chinese, with Wi-Fi setup,
   disk selection, an installation summary, a live log, and a reboot action.
-- **Guarded upgrades** — pins the kernel, glibc, pacman, and other base packages
+- **Guarded upgrades** (rolling installer) — pins the kernel, glibc, pacman, and other base packages
   in `pacman.conf`, so regular updates cannot break the installed system.
 - **Logging** — the full installation transcript is written to
   `/tmp/nvazen-install.log`.
+
+## LTSC edition (2026.12.12+)
+
+The LTSC (Long-Term Servicing Channel) edition is the slow-moving, "install it and
+forget it" variant of NVazen. Its installer is a separate file because the target
+system is different from the rolling one:
+
+- **Online-only installation.** No bundled offline repository; the installer
+  probes six Arch mirrors (Australia + global), throws away mirrors whose package
+  database is more than three days behind, sorts the rest by latency and lets
+  pacman rotate on failure. `pacstrap` is retried up to three times.
+- **A real base desktop.** `plasma-meta` plus Dolphin, Konsole, Kate, Ark,
+  Gwenview, Okular, kcalc, kio-extras, Firefox, Noto fonts (incl. CJK and emoji),
+  cups, BlueZ and PipeWire — the previous LTSC build only installed the Azen
+  components, so a fresh desktop looked empty.
+- **Plasma Login instead of SDDM.** `plasma-login-manager` is enabled via
+  `systemctl enable plasmalogin`; SDDM is no longer installed.
+- **Desktop ready on first boot.** The installer writes `user-dirs.dirs`, pre-places
+  nine desktop shortcuts, and rewrites the taskbar pins and start-menu favorites
+  so that only applications that really exist on the target are referenced.
+- **No host leftovers.** The build step strips monitor layouts, desktop icon
+  positions, screen mappings and menu history that belong to the developer's
+  machine, so the LTSC layout is identical everywhere.
+- **Verification output.** The installer prints the final dependency check,
+  the login-manager target, the missing base apps and the desktop shortcut count
+  to `/tmp/nvazen-install.log`.
+
+`nvazen-gui-ltsc` is the matching wizard: same three-step flow (language →
+network → disk), but the network page keeps retrying every six seconds and the
+wizard cannot continue until the machine is online.
 
 ## How it works
 

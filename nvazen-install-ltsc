@@ -1,0 +1,797 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+
+# ============================================================
+#  NVazen 安装器 - 核心逻辑
+#
+#  v4 LTSC (2026-12-12)：
+#    * 安装「完整的基础桌面」：KDE 基础应用 + Firefox + 字体/工具 + Azen 应用
+#      （不是只装 Azen 组件——上一版那样会得到一个空任务栏/空桌面）
+#    * 桌面预置图标、开始菜单固定项、任务栏钉选，开箱即用
+#    * 登录界面用 Plasma Login (plasmalogin)，不再用 SDDM
+#    * 仅支持联网安装（不再内置离线软件源）
+#    * 完整照搬用户 Plasma 配置（Azen 时钟 / 通知中心 / 天气 / 任务栏 / 壁纸），
+#      但布局里只保留新系统真正安装了的软件
+#    * 组件统一安装到 /opt/nvazen（与 nvazen_update 对齐）
+# ============================================================
+
+# 支持通过 export 变量运行，或者脚本内交互输入
+TARGET_DISK="${NV_TARGET_DISK:-}"
+HOSTNAME="${NV_HOSTNAME:-nvazen}"
+USERNAME="${NV_USERNAME:-nvazen}"
+USER_PASS="${NV_USER_PASS:-}"
+ROOT_PASS="${NV_ROOT_PASS:-$USER_PASS}"
+FS_TYPE="${NV_FS_TYPE:-ext4}"
+TIMEZONE="${NV_TIMEZONE:-UTC}"
+LOCALE="${NV_LOCALE:-en_US.UTF-8}"
+KEYMAP="${NV_KEYMAP:-us}"
+
+PAYLOAD="/usr/local/share/nvazen/payload"
+INSTALL_BASE="/opt/nvazen"
+LOG_FILE="/tmp/nvazen-install.log"
+
+log()  { echo -e "\e[1;34m[NVazen]\e[0m $*" | tee -a "$LOG_FILE"; }
+warn() { echo -e "\e[1;33m[警告]\e[0m $*" | tee -a "$LOG_FILE" >&2; }
+die()  { echo -e "\e[1;31m[错误]\e[0m $*" | tee -a "$LOG_FILE" >&2; exit 1; }
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+# --- 前置检查 ---
+[[ $EUID -eq 0 ]] || die "请用 root 运行。"
+[[ -n "$TARGET_DISK" ]] || die "未指定目标磁盘 (NV_TARGET_DISK)。"
+[[ -b "$TARGET_DISK" ]] || die "目标磁盘不存在：$TARGET_DISK"
+[[ -d "$PAYLOAD" ]] || die "ISO 内置资源缺失：$PAYLOAD"
+
+# 如果没有通过环境变量提供密码，则命令行提示输入
+if [[ -z "$USER_PASS" ]]; then
+  read -rsp "请输入用户 $USERNAME 的密码: " USER_PASS; echo
+  read -rsp "请再次输入密码: " USER_PASS2; echo
+  [[ "$USER_PASS" == "$USER_PASS2" ]] || die "两次密码不一致。"
+fi
+[[ -n "$ROOT_PASS" ]] || ROOT_PASS="$USER_PASS"
+
+[[ "$FS_TYPE" == "ext4" || "$FS_TYPE" == "btrfs" ]] || die "不支持的文件系统：$FS_TYPE"
+
+# 强制检查 UEFI 环境
+if [ ! -d /sys/firmware/efi ]; then
+  die "当前环境非 UEFI 启动，NVazen 仅支持 UEFI 模式。"
+fi
+
+log "目标磁盘：$TARGET_DISK"
+log "文件系统：$FS_TYPE"
+log "主机名：$HOSTNAME"
+
+if [[ "${NV_YES:-0}" != "1" ]]; then
+  read -rp "确认清空 $TARGET_DISK 并安装？输入 YES：" ans
+  [[ "$ans" == "YES" ]] || die "用户取消。"
+fi
+
+# --- 自动配网模块 ---
+check_and_connect_network() {
+  log "检测网络连接（LTSC 仅支持联网安装）..."
+  # 给 DHCP / NetworkManager 一点时间，最多约 16 秒
+  for _ in {1..8}; do
+    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+      log "网络已连接，继续安装。"
+      return 0
+    fi
+    sleep 2
+  done
+
+  # GUI 模式（stdin 非终端）：不读交互输入，直接给出明确指引
+  if [[ ! -t 0 ]]; then
+    die "未检测到网络连接。请回到安装器的「连接网络」页面完成 WiFi/网线配对后重试。"
+  fi
+
+  warn "未检测到网络，尝试启动 NetworkManager..."
+  systemctl start NetworkManager
+  sleep 2
+
+  # 管道 + pipefail 时会因为 grep 没匹配而让整个赋值失败，所以补 || true
+  WIFI_IFACE=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | grep ":wifi" | cut -d: -f1 | head -n 1 || true)
+
+  if [[ -z "$WIFI_IFACE" ]]; then
+    warn "未找到无线网卡，请检查有线连接或手动配置网络。"
+    return 1
+  fi
+
+  log "扫描附近的 WiFi 网络 ($WIFI_IFACE)..."
+  nmcli device wifi rescan ifname "$WIFI_IFACE" 2>/dev/null || true
+  sleep 2
+  nmcli -f SSID,SIGNAL,SECURITY device wifi list ifname "$WIFI_IFACE"
+
+  echo ""
+  read -rp "请输入要连接的 WiFi 名称 (SSID): " WIFI_SSID
+  [[ -n "$WIFI_SSID" ]] || die "未输入 WiFi 名称，退出。"
+
+  read -rsp "请输入 WiFi 密码 (按回车无密码): " WIFI_PASS; echo
+
+  log "正在连接 WiFi: $WIFI_SSID ..."
+  if [[ -z "$WIFI_PASS" ]]; then
+    nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IFACE" || die "连接失败。"
+  else
+    nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASS" ifname "$WIFI_IFACE" || die "连接失败。"
+  fi
+
+  for _ in {1..6}; do
+    ping -c 1 -W 3 archlinux.org &>/dev/null && { log "WiFi 连接成功，继续安装。"; return 0; }
+    sleep 2
+  done
+  die "无法访问外网，请检查网络设置。"
+}
+
+# --- LTSC 仅联网安装 ---
+check_and_connect_network
+
+# --- 分区与格式化 ---
+log "开始分区并格式化..."
+umount "${TARGET_DISK}"* 2>/dev/null || true
+swapoff -a 2>/dev/null || true
+wipefs -a "$TARGET_DISK" 2>/dev/null || true
+dd if=/dev/zero of="$TARGET_DISK" bs=1M count=10 conv=fsync status=none
+sync
+partprobe "$TARGET_DISK" 2>/dev/null || true
+sleep 2
+sgdisk --zap-all "$TARGET_DISK" 2>/dev/null || true
+sleep 2
+
+PART_PREFIX="$TARGET_DISK"
+case "$TARGET_DISK" in *nvme*|*mmcblk*|*loop*) PART_PREFIX="${TARGET_DISK}p" ;; esac
+EFI_PART="${PART_PREFIX}1"
+ROOT_PART="${PART_PREFIX}3"
+SWAP_PART="${PART_PREFIX}2"
+
+sgdisk -n 1:0:+512M -t 1:ef00 -c 1:"EFI" "$TARGET_DISK"
+sgdisk -n 2:0:+4G   -t 2:8200 -c 2:"SWAP" "$TARGET_DISK"
+sgdisk -n 3:0:0     -t 3:8300 -c 3:"ROOT" "$TARGET_DISK"
+partprobe "$TARGET_DISK" 2>/dev/null || true
+sleep 3
+
+mkfs.fat -F32 -n EFI "$EFI_PART"
+if [[ "$FS_TYPE" == "btrfs" ]]; then
+  mkfs.btrfs -f -L NVROOT "$ROOT_PART"
+else
+  mkfs.ext4 -F -L NVROOT "$ROOT_PART"
+fi
+mkswap -L NVSWAP "$SWAP_PART"
+
+# --- 挂载 ---
+log "挂载文件系统..."
+if [[ "$FS_TYPE" == "btrfs" ]]; then
+  mount "$ROOT_PART" /mnt
+  btrfs subvolume create /mnt/@
+  btrfs subvolume create /mnt/@home
+  umount /mnt
+  mount -o subvol=@,compress=zstd:3,noatime "$ROOT_PART" /mnt
+  mkdir -p /mnt/home
+  mount -o subvol=@home,compress=zstd:3,noatime "$ROOT_PART" /mnt/home
+else
+  mount "$ROOT_PART" /mnt
+fi
+mkdir -p /mnt/boot/efi
+mount "$EFI_PART" /mnt/boot/efi
+swapon "$SWAP_PART"
+
+# --- 软件源与 pacstrap（仅联网安装）---
+log "安装基础系统 (LTS 内核 + KDE Plasma 桌面 + 基础应用 + Azen 应用依赖)..."
+rm -f /mnt/var/lib/pacman/db.lck 2>/dev/null || true
+# LTSC 基础桌面清单（2026-12-12 修订：上一版只装 Azen 组件，结果任务栏/桌面全空）：
+#   base / linux-lts / firmware / NetworkManager / boot：系统必需
+#   plasma-meta：完整 KDE Plasma（含 systemsettings / spectacle / kup / kscreen /
+#                powerdevil / print-manager / plasma-nm / plasma-pa 等托盘组件）
+#   plasma-login-manager：登录界面（plasma-meta 6.8 已依赖，这里显式列出）
+#   dolphin konsole kate ark gwenview okular kcalc kio-extras：KDE 基础应用
+#   firefox：基础浏览器（Azenium 仍是默认浏览器）
+#   noto-fonts / noto-fonts-cjk / noto-fonts-emoji：拉丁、中文、emoji 字体
+#   python-pyqt6(-webengine)：Azenium / ProcManager；python-pyte：DeepTerminal；
+#   python-psutil：ProcManager
+#   ktexteditor/kparts/kio：ArchiveManager 的 dolphinpart / konsolepart 后台引擎
+#   pipewire 全套：声音；bluez：蓝牙；alsa-utils：音量工具；cups：打印服务
+#   xdg-user-dirs/xdg-utils：桌面等标准用户目录；压缩/下载工具：日常基础
+#   注意：没有 base-devel / linux-lts-headers / python-pygame / 离线源
+PKGS="base linux-lts linux-firmware networkmanager sudo grub efibootmgr os-prober \
+plasma-meta plasma-login-manager \
+dolphin konsole kate ark gwenview okular kcalc kio-extras \
+firefox noto-fonts noto-fonts-cjk noto-fonts-emoji \
+python-pyqt6 python-pyqt6-webengine python-pyte python-psutil \
+ktexteditor kparts kio kdeconnect \
+pipewire pipewire-pulse wireplumber bluez bluez-utils alsa-utils cups \
+xdg-user-dirs xdg-utils unzip zip 7zip curl wget"
+[[ "$FS_TYPE" == "btrfs" ]] && PKGS="$PKGS btrfs-progs"
+
+log "在线安装：选择镜像源..."
+for _ in {1..15}; do ping -c 1 -W 1 archlinux.org &>/dev/null && break; sleep 2; done
+
+# 候选镜像（2026-12-11 从澳洲网络实测，全部支持 HTTP Range 续传）
+#   为什么不再只挑“最快的那一个”：
+#     * archlinux.mirror.digitalpacific.com.au 的 core.db 停在 2026-10-02，早就不再同步；
+#       但它离得近、core.db 响应快，所以以前“测延迟挑最快”总是选中它 → 包是旧的还会 404。
+#     * mirrors.ustc.edu.cn 从澳洲网络访问返回 403，原来的兜底源其实等于不存在。
+#     * 单源 + 单兜底 = 两个一起抽风就整单失败（2026-12-11 的失败就是这种情况）。
+#   现在：探活 → 丢弃过旧镜像 → 全部按延迟排序写进 mirrorlist，pacman 会按顺序自动换源。
+MIRRORS=(
+  "https://mirror.aarnet.edu.au/pub/archlinux"
+  "https://gsl-syd.mm.fcix.net/archlinux"
+  "https://syd.mirror.rackspace.com/archlinux"
+  "https://geo.mirror.pkgbuild.com"
+  "https://mirrors.kernel.org/archlinux"
+  "https://mirrors.tuna.tsinghua.edu.cn/archlinux"
+)
+
+declare -A M_TS=() M_T=()
+MAX_TS=0
+# 用 GET 探测（有些镜像拦 HEAD），一次请求同时拿到状态码、耗时和 Last-Modified
+_dbtmp=$(mktemp -d /tmp/nv-mirror.XXXXXX)
+for m in "${MIRRORS[@]}"; do
+  : > "$_dbtmp/hdr"
+  probe=$(curl -sL --connect-timeout 5 --max-time 15 -D "$_dbtmp/hdr" -o "$_dbtmp/db" \
+            -w '%{http_code} %{time_total}' "$m/core/os/x86_64/core.db" 2>/dev/null || echo "000 99")
+  if [[ "${probe%% *}" != "200" ]]; then
+    warn "镜像不可用（HTTP ${probe%% *}），跳过：$m"
+    continue
+  fi
+  t=${probe##* }
+  lm=$(grep -i '^last-modified:' "$_dbtmp/hdr" | tail -1 | tr -d '\r' | sed 's/^[Ll]ast-[Mm]odified: *//')
+  ts=$(date -u -d "$lm" +%s 2>/dev/null || echo 0)
+  M_TS[$m]="$ts"; M_T[$m]="$t"
+  if (( ts > MAX_TS )); then MAX_TS=$ts; fi
+done
+rm -rf "$_dbtmp"
+[[ ${#M_T[@]} -gt 0 ]] || die "所有镜像都连不上。请检查网络（WiFi / 网线 / DNS）后重试。"
+
+# 镜像数据比最新源落后 3 天以上 → 丢弃（避免装到几个月前的老包、以及旧库里的文件名 404）
+SERVERS=()
+for m in "${!M_T[@]}"; do
+  if (( MAX_TS > 0 && ${M_TS[$m]} > 0 && ${M_TS[$m]} < MAX_TS - 259200 )); then
+    warn "镜像数据过旧（$(date -u -d "@${M_TS[$m]}" '+%Y-%m-%d')），跳过：$m"
+  else
+    SERVERS+=("$m")
+  fi
+done
+[[ ${#SERVERS[@]} -gt 0 ]] || SERVERS=("${!M_T[@]}")
+
+# 按 core.db 响应时间从快到慢排序（全部保留，pacman 按顺序自动换源）
+_pre=("${SERVERS[@]}")
+mapfile -t SERVERS < <(for m in "${_pre[@]}"; do printf '%s\t%s\n' "${M_T[$m]}" "$m"; done | sort -n | cut -f2)
+: > /etc/pacman.d/mirrorlist
+_n=0
+for m in "${SERVERS[@]}"; do
+  _n=$((_n + 1))
+  echo "Server = $m/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
+  log "  镜像 #$_n  $m"
+done
+log "  共 ${#SERVERS[@]} 个源，任一源失败会自动切到下一个。"
+
+# ParallelDownloads 10 → 5：QEMU 用户态 NAT / 家用宽带下 10 路并发容易互相饿死，
+# 触发 pacman「10 秒内低于 1 字节/秒就中断」的保护（截图里那串 Operation too slow）。
+if grep -q '^ParallelDownloads' /etc/pacman.conf; then
+  sed -i 's/^ParallelDownloads.*/ParallelDownloads = 5/' /etc/pacman.conf
+else
+  sed -i '/^\[options\]/a ParallelDownloads = 5' /etc/pacman.conf
+fi
+
+pacman-key --init 2>/dev/null || true
+pacman-key --populate archlinux 2>/dev/null || true
+
+# 失败重试：先清掉半截的 .part 文件（不支持 Range 的镜像留着会报 "Cannot resume"），
+# 再把队首镜像转到队尾，下一次换个源当主力。
+rotate_mirrors() {
+  local first
+  first=$(head -n 1 /etc/pacman.d/mirrorlist)
+  tail -n +2 /etc/pacman.d/mirrorlist > /etc/pacman.d/mirrorlist.new
+  echo "$first" >> /etc/pacman.d/mirrorlist.new
+  mv -f /etc/pacman.d/mirrorlist.new /etc/pacman.d/mirrorlist
+  log "  换源后主力镜像：$(sed -n 's/^Server = //p' /etc/pacman.d/mirrorlist | head -n 1)"
+}
+
+install_with_retry() {
+  local attempt=1 max=3
+  while true; do
+    rm -f /mnt/var/cache/pacman/pkg/*.part 2>/dev/null || true
+    # 注意：这里绝对不能写成 `yes | pacstrap`。
+    # 本脚本开了 `set -o pipefail`，pacstrap 成功退出时 yes 会拿到 SIGPIPE(141)，
+    # 整条管道被判失败 —— 会“装完了却报安装失败”，2026-12-11 就是这么踩的。
+    # pacstrap 非交互时自带 --noconfirm，stdin 用 /dev/null 就够了。
+    if pacstrap -K /mnt $PKGS < /dev/null; then
+      return 0
+    fi
+    if (( attempt >= max )); then
+      return 1
+    fi
+    warn "第 $attempt/$max 次安装失败，清理未完成缓存并换源重试..."
+    attempt=$((attempt + 1))
+    rotate_mirrors
+    sleep 3
+  done
+}
+
+# 失败时把日志也留一份到目标盘上，方便事后看（Live 环境 /tmp 在内存里，关机就没了）
+if ! install_with_retry; then
+  mkdir -p /mnt/var/log 2>/dev/null || true
+  cp -a "$LOG_FILE" /mnt/var/log/nvazen-install.log 2>/dev/null || true
+  die "基础系统安装失败（pacstrap，已重试 3 次）。完整日志已尝试保存到目标盘 /var/log/nvazen-install.log；请检查网络或换一块磁盘后重试。"
+fi
+genfstab -U /mnt >> /mnt/etc/fstab
+
+# 目标系统也用这套已验证可用的源，否则装完 pacman -Syu 会提示 “没有配置服务器”
+install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist
+log "  ✓ 目标系统镜像列表已写入（$(grep -c '^Server' /mnt/etc/pacman.d/mirrorlist) 个源）"
+
+# ============================================================
+#  A. 从 ISO 内置 payload 部署 Azen 应用
+#     （全部安装到目标系统 /opt/nvazen，与 nvazen_update 对齐）
+# ============================================================
+log "部署 Azen 应用 (内置 payload)..."
+UH="/mnt/home/$USERNAME"
+UD="$UH/.local/share"
+mkdir -p "$UH/.config" "$UH/.local/bin" "$UD" "$UH/.icons" "$UH/assets" \
+         /mnt/usr/share/applications /mnt/usr/share/pixmaps \
+         /mnt/usr/share/icons/hicolor /mnt/usr/local/bin /mnt/etc
+
+mkdir -p "/mnt$INSTALL_BASE"
+for app in deepterminal azenium archive-manager procmanager naap nvazen-update-gui; do
+  if [[ -d "$PAYLOAD/apps/$app" ]]; then
+    rm -rf "/mnt$INSTALL_BASE/$app"
+    cp -a "$PAYLOAD/apps/$app" "/mnt$INSTALL_BASE/$app"
+    log "  ✓ $app"
+  else
+    warn "  ✗ $app 不在 payload 中，跳过"
+  fi
+done
+
+# 可执行权限（squashfs 内权限可能受限，这里强制补上）
+for b in archive-manager/archive-manager naap/freeze-manager \
+         nvazen-update-gui/nvazen-update; do
+  chmod +x "/mnt$INSTALL_BASE/$b" 2>/dev/null || true
+done
+
+# --- 图标 ---
+cp -a "/mnt$INSTALL_BASE/deepterminal/deepterm.png" /mnt/usr/share/pixmaps/deepterminal.png 2>/dev/null || true
+if [[ -d "/mnt$INSTALL_BASE/azenium/assets/icons/hicolor" ]]; then
+  cp -r "/mnt$INSTALL_BASE/azenium/assets/icons/hicolor/." /mnt/usr/share/icons/hicolor/
+fi
+for s in 48 64 128 256; do
+  mkdir -p "/mnt/usr/share/icons/hicolor/${s}x${s}/apps"
+  cp -a "/mnt$INSTALL_BASE/nvazen-update-gui/assets/icons/$s.png" \
+        "/mnt/usr/share/icons/hicolor/${s}x${s}/apps/org.nvazen.update.png" 2>/dev/null || true
+done
+cp -a "/mnt$INSTALL_BASE/procmanager/assets/icon.svg" /mnt/usr/share/pixmaps/procmanager.svg 2>/dev/null || true
+
+# --- 壁纸：payload 里的全部带上（配置里 Image= 引用的那张必须存在，否则黑屏）---
+mkdir -p /mnt/usr/share/wallpapers/nvazen "$UH/assets"
+cp -a "$PAYLOAD/wallpapers/." /mnt/usr/share/wallpapers/nvazen/
+cp -a "$PAYLOAD/wallpapers/." "$UH/assets/"
+cp -a "$PAYLOAD/etc/icon2.png" /mnt/usr/share/pixmaps/icon2.png 2>/dev/null || true
+cp -a "$PAYLOAD/wallpapers/nvazen11.png" /mnt/usr/share/pixmaps/nvazen11.png 2>/dev/null || true
+
+# --- .desktop 入口（系统级，全部绝对路径）---
+cat > /mnt/usr/share/applications/deepterminal.desktop <<EOF
+[Desktop Entry]
+Version=1.1
+Type=Application
+Name=DeepTerminal
+GenericName=Terminal
+Comment=Native terminal for PowerShell 7, Bash and any shell
+Exec=/usr/local/bin/deepterminal
+Icon=deepterminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;pwsh;bash;pty;
+StartupNotify=true
+StartupWMClass=DeepTerminal
+EOF
+
+cat > /mnt/usr/share/applications/azenium.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Azenium
+GenericName=Web Browser
+Comment=Azenium - Chromium-based lightweight web browser
+Exec=env QTWEBENGINE_CHROMIUM_FLAGS="--no-proxy-server --disable-quic" python3 /opt/nvazen/azenium/main.py
+Icon=azenium
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;azen;
+StartupWMClass=Azenium
+EOF
+
+cat > /mnt/usr/share/applications/org.azendev.ArchiveManager.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=ArchiveManager
+Comment=A Windows 11 style file manager with a built-in code editor and terminal
+Exec=/usr/local/bin/archive-manager %f
+Icon=system-file-manager
+MimeType=inode/directory;
+Categories=Qt;KDE;System;FileManager;
+Terminal=false
+StartupNotify=true
+EOF
+
+cat > /mnt/usr/share/applications/org.nvazen.update.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=NVazen Update
+GenericName=Software Updater
+GenericName[zh_CN]=软件更新器
+Comment=Check and install NVazen updates
+Comment[zh_CN]=检查并安装 NVazen 更新
+Exec=/opt/nvazen/nvazen-update-gui/nvazen-update
+Icon=org.nvazen.update
+Terminal=false
+Categories=System;Qt;
+StartupNotify=false
+EOF
+
+cat > /mnt/usr/share/applications/procmanager.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=ProcManager
+Comment=Windows 11 style process manager for NVazen
+Exec=/usr/bin/python3 /opt/nvazen/procmanager/run.py --desktop --no-browser
+Icon=procmanager
+Terminal=false
+Categories=System;Monitor;
+Keywords=process;task;manager;monitor;
+StartupNotify=true
+EOF
+
+# --- ArchiveManager 启动器（无参数打开主窗口；带目录参数时交给 --url）---
+cat > /mnt/usr/local/bin/archive-manager <<'LAUNCHER'
+#!/bin/sh
+if [ "$#" -gt 0 ]; then
+  exec /opt/nvazen/archive-manager/archive-manager --url "$1"
+fi
+exec /opt/nvazen/archive-manager/archive-manager
+LAUNCHER
+chmod +x /mnt/usr/local/bin/archive-manager
+
+# --- DeepTerminal 启动器（与 nvazen-update post.sh 保持一致）---
+cat > /mnt/usr/local/bin/deepterminal <<'LAUNCHER'
+#!/bin/sh
+exec python3 /opt/nvazen/deepterminal/deepter.py "$@"
+LAUNCHER
+chmod +x /mnt/usr/local/bin/deepterminal
+
+# --- nvazen_update CLI（重点组件）+ 配置文件 ---
+install -m755 "$PAYLOAD/apps/nvazen-update/nvazen_update" /mnt/usr/local/bin/nvazen_update
+cat > /mnt/etc/nvazen-update.conf <<EOF
+# NVazen Update 配置（由安装器生成）
+# 组件路径相对于 INSTALL_BASE，或使用绝对路径
+INSTALL_BASE=/opt/nvazen
+COMPONENTS="DeepTerminal:deepterminal Azenium:azenium ArchiveManager:archive-manager ProcManager:procmanager NAAP:naap NVazenUpdate:nvazen-update-gui"
+EOF
+log "  ✓ nvazen_update CLI + /etc/nvazen-update.conf"
+
+# --- sysfetch（用户级）---
+install -m755 "$PAYLOAD/apps/sysfetch/sysfetch" "$UH/.local/bin/sysfetch"
+mkdir -p "$UD/sysfetch"
+cp -a "$PAYLOAD/apps/sysfetch/assets/." "$UD/sysfetch/"
+log "  ✓ sysfetch"
+
+# --- 用户 shell 环境（home 先于 useradd 存在，故手动提供）---
+cat > "$UH/.bashrc" <<'BASHRC'
+# ~/.bashrc — NVazen
+[[ $- != *i* ]] && return
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+alias la='ls -A'
+alias ll='ls -lh'
+export PATH="$HOME/.local/bin:$PATH"
+BASHRC
+cat > "$UH/.bash_profile" <<'PROFILE'
+# ~/.bash_profile — NVazen
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+PROFILE
+
+# --- NAAP（预编译二进制 + KWin 脚本 + systemd user 服务）---
+mkdir -p "$UD/kwin/scripts/freeze-manager"
+cp -a "/mnt$INSTALL_BASE/naap/kwin-script/." "$UD/kwin/scripts/freeze-manager/"
+mkdir -p "$UH/.config/systemd/user"
+sed "s|@CMAKE_INSTALL_PREFIX@/bin/freeze-manager|/opt/nvazen/naap/freeze-manager|" \
+  "/mnt$INSTALL_BASE/naap/systemd/naap.service.in" > "$UH/.config/systemd/user/naap.service"
+
+# 首次登录自动完成 systemctl --user enable 与 KWin 重载
+mkdir -p "$UH/.local/bin" "$UH/.config/autostart"
+cat > "$UH/.local/bin/naap-firstboot.sh" <<'FIRST'
+#!/usr/bin/env bash
+# NAAP first-boot: 完成 user session 内的启用步骤后自删
+systemctl --user daemon-reload
+systemctl --user enable --now naap.service
+kwriteconfig6 --file kwinrc --group Plugins --key freeze-managerEnabled true 2>/dev/null || true
+qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null || true
+rm -f "$HOME/.config/autostart/naap-firstboot.desktop"
+FIRST
+chmod +x "$UH/.local/bin/naap-firstboot.sh"
+cat > "$UH/.config/autostart/naap-firstboot.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=NAAP First Boot
+Exec=/home/$USERNAME/.local/bin/naap-firstboot.sh
+Terminal=false
+X-KDE-autostart-phase=2
+EOF
+log "  ✓ NAAP（freeze-manager + KWin 脚本 + 首次登录自动启用）"
+
+# ============================================================
+#  B. 完整 Plasma 布局（原样拷贝用户配置）
+# ============================================================
+log "应用 KDE Plasma 布局与壁纸..."
+
+# 壁纸：完全按用户当前配置（不随机、不轮播）
+# 文件已在 A 段复制到 /usr/share/wallpapers/nvazen 和 $UH/assets
+log "壁纸：沿用主题配置里的当前壁纸"
+
+# 配置文件 → ~/.config，并把 /home/nvazen 路径统一改为 /home/$USERNAME
+for f in "$PAYLOAD"/plasma/config/*; do
+  base=$(basename "$f")
+  cp -a "$f" "$UH/.config/$base"
+  # kdedefaults 是目录，只对普通配置文件做路径替换
+  if [[ -f "$UH/.config/$base" ]]; then
+    sed -i "s|/home/nvazen|/home/$USERNAME|g" "$UH/.config/$base"
+  fi
+done
+
+# --- Dolphin / Konsole 保持可见（2026-12-12 修订）---
+# 旧版为了让 ArchiveManager / DeepTerminal 当默认应用，用 NoDisplay 把这两个
+# .desktop 藏起来，结果用户看到的是“系统里什么软件都没有”。现在正常显示；
+# 默认应用改由 mimeapps.list / kdeglobals 指定，不需要藏。
+log "  ✓ Dolphin / Konsole 正常显示（默认文件管理器仍是 ArchiveManager）"
+
+# 默认应用：文件管理器 ArchiveManager、浏览器 Azenium
+cat > "$UH/.config/mimeapps.list" <<'MIME'
+[Default Applications]
+inode/directory=org.azendev.ArchiveManager.desktop
+x-scheme-handler/http=azenium.desktop
+x-scheme-handler/https=azenium.desktop
+x-scheme-handler/about=azenium.desktop
+text/html=azenium.desktop
+
+[Added Associations]
+inode/directory=org.azendev.ArchiveManager.desktop;org.kde.dolphin.desktop;
+MIME
+
+# 开始菜单按钮自定义图片（customButtonImage 引用）
+mkdir -p "$UH/assets"
+cp -a "$PAYLOAD/plasma/menu-button/." "$UH/assets/" 2>/dev/null || true
+
+# 自定义 plasmoids → 用户目录（面板实际用到的）
+mkdir -p "$UD/plasma/plasmoids"
+for p in com.azen.winsearch org.fenestra.menu11 com.azen.clock com.azen.notifycenter \
+         Minimal.chaac.weather luisbocanegra.panel.colorizer; do
+  if [[ -d "$PAYLOAD/plasma/plasmoids/$p" ]]; then
+    rm -rf "$UD/plasma/plasmoids/$p"
+    cp -a "$PAYLOAD/plasma/plasmoids/$p" "$UD/plasma/plasmoids/$p"
+    log "  ✓ plasmoid $p"
+  fi
+done
+
+# 主题资源：用户级 + 系统级各放一份
+mkdir -p "$UD/plasma/desktoptheme" /mnt/usr/share/plasma/desktoptheme
+cp -a "$PAYLOAD/plasma/desktoptheme/." "$UD/plasma/desktoptheme/"
+cp -a "$PAYLOAD/plasma/desktoptheme/." /mnt/usr/share/plasma/desktoptheme/
+
+mkdir -p "$UD/plasma/look-and-feel"
+cp -a "$PAYLOAD/plasma/look-and-feel/." "$UD/plasma/look-and-feel/"
+
+mkdir -p "$UD/color-schemes" /mnt/usr/share/color-schemes
+cp -a "$PAYLOAD/plasma/color-schemes/." "$UD/color-schemes/"
+cp -a "$PAYLOAD/plasma/color-schemes/." /mnt/usr/share/color-schemes/
+
+mkdir -p "$UD/icons" /mnt/usr/share/icons
+cp -a "$PAYLOAD/plasma/icons/." "$UD/icons/"
+cp -a "$PAYLOAD/plasma/icons/." /mnt/usr/share/icons/
+
+mkdir -p "$UH/.icons" /mnt/usr/share/icons
+cp -a "$PAYLOAD/plasma/cursors/." "$UH/.icons/"
+cp -a "$PAYLOAD/plasma/cursors/." /mnt/usr/share/icons/
+
+mkdir -p "$UD/aurorae" /mnt/usr/share/aurorae
+cp -a "$PAYLOAD/plasma/aurorae/." "$UD/aurorae/"
+cp -a "$PAYLOAD/plasma/aurorae/." /mnt/usr/share/aurorae/
+
+mkdir -p "$UD/sounds" /mnt/usr/share/sounds
+cp -a "$PAYLOAD/plasma/sounds/." "$UD/sounds/"
+cp -a "$PAYLOAD/plasma/sounds/." /mnt/usr/share/sounds/
+
+# os-release 品牌标识
+cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
+log "  ✓ Plasma 布局 + 主题 + 壁纸完成"
+
+# ============================================================
+#  B2. 开箱即用的桌面
+#      * XDG 用户目录（Desktop/Downloads/...）
+#      * 桌面快捷方式：装了什么就摆什么
+#      * 任务栏钉选 / 开始菜单固定项：按“目标系统真的存在”再过滤一遍
+# ============================================================
+log "布置桌面图标与开始菜单..."
+
+# --- XDG 用户目录 ---
+# 不依赖首次登录时 xdg-user-dirs-update 的时机：如果 Plasma 先读 Desktop 目录，
+# 而 ~/Desktop 还不存在，桌面就会显示为空（2026-12-11 那版的“桌面什么都没有”）。
+for d in Desktop Downloads Documents Pictures Music Videos Public Templates; do
+  mkdir -p "$UH/$d"
+done
+cat > "$UH/.config/user-dirs.dirs" <<'XDD'
+# 由 nvazen-install 生成
+XDG_DESKTOP_DIR="$HOME/Desktop"
+XDG_DOWNLOAD_DIR="$HOME/Downloads"
+XDG_DOCUMENTS_DIR="$HOME/Documents"
+XDG_MUSIC_DIR="$HOME/Music"
+XDG_PICTURES_DIR="$HOME/Pictures"
+XDG_VIDEOS_DIR="$HOME/Videos"
+XDG_PUBLICSHARE_DIR="$HOME/Public"
+XDG_TEMPLATES_DIR="$HOME/Templates"
+XDD
+printf 'en_US\n' > "$UH/.config/user-dirs.locale"
+
+# --- 桌面快捷方式（与任务栏钉选同一份清单）---
+DESKTOP_APPS=(
+  org.azendev.ArchiveManager
+  deepterminal
+  azenium
+  firefox
+  org.kde.dolphin
+  org.kde.konsole
+  kate
+  systemsettings
+  procmanager
+  org.nvazen.update
+)
+DESKTOP_INSTALLED=()
+for d in "${DESKTOP_APPS[@]}"; do
+  if [[ -f "/mnt/usr/share/applications/$d.desktop" ]]; then
+    cp -a "/mnt/usr/share/applications/$d.desktop" "$UH/Desktop/$d.desktop"
+    # Plasma 会给 ~/Desktop 里“不可执行”的 .desktop 加一个红色感叹号（未信任）；
+    # chmod +x 之后就是正常图标，双击直接启动
+    chmod +x "$UH/Desktop/$d.desktop"
+    DESKTOP_INSTALLED+=("$d")
+  else
+    warn "桌面图标跳过：目标系统没有 $d.desktop"
+  fi
+done
+log "  ✓ 桌面图标 ${#DESKTOP_INSTALLED[@]} 个：${DESKTOP_INSTALLED[*]}"
+
+# --- 任务栏钉选 / 开始菜单固定项：只写“目标系统里真的有”的 ---
+# payload 里给的是完整清单；这里按 /mnt/usr/share/applications 实际存在与否再过滤，
+# 避免出现 “?” 占位图标或者点了没反应的钉选。
+python3 - "$UH/.config/plasma-org.kde.plasma.desktop-appletsrc" "/mnt/usr/share/applications" <<'PYFILTER'
+import re
+import sys
+from pathlib import Path
+
+cfg = Path(sys.argv[1])
+appdir = Path(sys.argv[2])
+if not cfg.exists():
+    sys.exit(0)
+
+pins = ['org.azendev.ArchiveManager', 'deepterminal', 'azenium', 'firefox',
+        'org.kde.dolphin', 'org.kde.konsole', 'systemsettings']
+favs = ['deepterminal', 'azenium', 'firefox', 'org.azendev.ArchiveManager',
+        'org.kde.dolphin', 'org.kde.konsole', 'kate', 'systemsettings']
+pins = [a for a in pins if (appdir / f'{a}.desktop').exists()]
+favs = [a for a in favs if (appdir / f'{a}.desktop').exists()]
+
+s = cfg.read_text(encoding='utf-8')
+s = re.sub(r'(?m)^launchers=.*$',
+           'launchers=' + ','.join(f'applications:{a}.desktop' for a in pins), s)
+s = re.sub(r'(?m)^favoriteApps=.*$',
+           'favoriteApps=' + ','.join(f'applications:{a}.desktop' for a in favs), s)
+cfg.write_text(s, encoding='utf-8')
+print(f'  ✓ 任务栏钉选 {len(pins)} 个 / 开始菜单固定 {len(favs)} 个')
+PYFILTER
+
+# ============================================================
+#  C. chroot 配置
+# ============================================================
+log "配置系统 (chroot)..."
+arch-chroot /mnt /bin/bash -e <<CHROOT_EOF
+ln -sf /usr/share/zoneinfo/${TIMEZONE} /etc/localtime
+hwclock --systohc
+echo "${LOCALE} UTF-8" > /etc/locale.gen
+locale-gen
+# 目标系统的 pacman 密钥环：pacstrap -K 只建了空环（Live 里没有可复制的 keyring），
+# 不 populate 的话装完系统 pacman -Syu 会全部“unknown trust”验签失败。
+pacman-key --populate archlinux 2>/dev/null || echo "WARN: pacman-key --populate 失败，装完需手动执行"
+echo "LANG=${LOCALE}" > /etc/locale.conf
+echo "KEYMAP=${KEYMAP}" > /etc/vconsole.conf
+echo "${HOSTNAME}" > /etc/hostname
+cat > /etc/hosts <<HOSTS
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   ${HOSTNAME}.localdomain ${HOSTNAME}
+HOSTS
+
+# 密码设置
+echo "root:${ROOT_PASS}" | chpasswd
+if ! id "${USERNAME}" &>/dev/null; then
+  useradd -m -G wheel,video,audio,storage,optical -s /bin/bash "${USERNAME}"
+fi
+echo "${USERNAME}:${USER_PASS}" | chpasswd
+echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+rm -f /etc/machine-id
+systemd-machine-id-setup
+systemctl enable NetworkManager
+# 登录界面：Plasma Login（plasmalogin）——service 自带 Alias=display-manager.service，
+# enable 之后 /etc/systemd/system/display-manager.service 会指向它（SDDM 不再安装）
+systemctl enable plasmalogin
+# 蓝牙（bluez 已安装）
+systemctl enable bluetooth 2>/dev/null || true
+# 打印（cups 已安装；socket 激活即可，不用常驻）
+systemctl enable cups.socket 2>/dev/null || true
+
+# 说明：正常版曾经把 IgnorePkg 插在 [core] 段里（pacman 只警告、不生效）。
+# LTSC 不锁内核/glibc，避免 Rolling 下的 partial upgrade 风险。
+
+if [[ "$FS_TYPE" == "btrfs" ]]; then
+  sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block filesystems keyboard fsck)/' /etc/mkinitcpio.conf
+fi
+mkinitcpio -P
+
+grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=NVazen --recheck
+grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo "GRUB_DISABLE_OS_PROBER=false" >> /etc/default/grub
+grub-mkconfig -o /boot/grub/grub.cfg
+
+update-desktop-database /usr/share/applications 2>/dev/null || true
+update-desktop-database /usr/local/share/applications 2>/dev/null || true
+CHROOT_EOF
+
+# ============================================================
+#  D. 收尾：用户目录归属 + 依赖验证
+# ============================================================
+log "修正用户目录归属..."
+chown -R "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
+chown "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
+
+log "验证 Azen 应用依赖..."
+arch-chroot /mnt /bin/bash -c '
+  for mod in "PyQt6:azenium" "PyQt6.QtWebEngineWidgets:azenium" "pyte:deepterminal" "psutil:procmanager"; do
+    m="${mod%%:*}"; n="${mod##*:}"
+    if python3 -c "import $m" 2>/dev/null; then
+      echo "OK   依赖 $m ($n)"
+    else
+      echo "WARN 依赖 $m ($n) 缺失"
+    fi
+  done
+  for b in /opt/nvazen/archive-manager/archive-manager /opt/nvazen/naap/freeze-manager \
+           /opt/nvazen/nvazen-update-gui/nvazen-update; do
+    if [ -x "$b" ] && ! ldd "$b" 2>/dev/null | grep -q "not found"; then
+      echo "OK   二进制 $b"
+    else
+      echo "WARN 二进制 $b 缺少动态库或不可执行"
+    fi
+  done
+' 2>&1 | tee -a "$LOG_FILE" || warn "依赖验证执行失败"
+
+log "验证桌面与登录界面..."
+arch-chroot /mnt /bin/bash -c '
+  dm=$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || true)
+  if [[ "$dm" == *plasmalogin.service ]]; then
+    echo "OK   登录界面 -> plasmalogin"
+  else
+    echo "WARN 登录界面未指向 plasmalogin（$dm）"
+  fi
+  if pacman -Qq sddm >/dev/null 2>&1; then
+    echo "WARN 仍安装着 sddm"
+  else
+    echo "OK   未安装 sddm"
+  fi
+  for p in dolphin konsole kate ark gwenview okular kcalc firefox systemsettings; do
+    pacman -Qq "$p" >/dev/null 2>&1 && echo "OK   基础应用 $p" || echo "WARN 基础应用 $p 未安装"
+  done
+' 2>&1 | tee -a "$LOG_FILE" || warn "桌面验证执行失败"
+log "  ✓ 桌面快捷方式：$(find "$UH/Desktop" -maxdepth 1 -name '*.desktop' 2>/dev/null | wc -l) 个"
+
+log "清理并完成..."
+# 目标盘上的 pacman 包缓存装完就没用了（LTSC 全套约 4.5G），别占着磁盘
+if [[ -d /mnt/var/cache/pacman/pkg ]]; then
+  _freed=$(du -sh /mnt/var/cache/pacman/pkg 2>/dev/null | cut -f1 || echo '?')
+  rm -rf /mnt/var/cache/pacman/pkg/* 2>/dev/null || true
+  log "  已清理安装包缓存（约 $_freed）"
+fi
+sync
+swapoff -a 2>/dev/null || true
+umount -R /mnt 2>/dev/null || umount -l /mnt 2>/dev/null || true
+log "✅ NVazen LTSC 安装完成！重启后进入你的桌面（桌面图标 / 任务栏钉选 / 开始菜单固定项都已就位）"
