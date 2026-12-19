@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  nvazen-doctor — one-file diagnostic report for NVazen Linux LTSC
+#
+#  Usage:  nvazen-doctor [output-file]
+#          (default: ~/nvazen-doctor-YYYYMMDD-HHMMSS.txt)
+#
+#  Read-only.  It only writes the report file itself, so it is safe to run
+#  on a live system and send the result for troubleshooting.
+# =============================================================================
+set -u
+
+OUT="${1:-$HOME/nvazen-doctor-$(date +%Y%m%d-%H%M%S).txt}"
+if ! : > "$OUT" 2>/dev/null; then
+  echo "nvazen-doctor: cannot write to $OUT" >&2
+  exit 1
+fi
+
+exec > >(tee "$OUT") 2>&1
+
+have() { command -v "$1" >/dev/null 2>&1; }
+sec()  { printf '\n===== %s =====\n' "$*"; }
+run()  { local title="$1"; shift; sec "$title"; printf '$ %s\n' "$*"; "$@" 2>&1 || echo "[exit $?]"; }
+
+echo "NVazen Doctor — generated $(date -Iseconds)"
+echo "Report: $OUT"
+
+sec "OS"
+run "os-release" cat /etc/os-release
+run "kernel" uname -a
+run "uptime" uptime -p
+
+sec "SESSION / USER"
+echo "USER=$USER  HOME=$HOME"
+echo "XDG_SESSION_TYPE=${XDG_SESSION_TYPE:-}  XDG_CURRENT_DESKTOP=${XDG_CURRENT_DESKTOP:-}"
+echo "WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}  DISPLAY=${DISPLAY:-}"
+run "id" id
+run "loginctl" loginctl show-user "$USER" -p Linger -p State 2>/dev/null
+
+sec "HOME OWNERSHIP / WRITABILITY"
+run "stat home" stat -c '%A %U:%G %n' /home /home/* 2>/dev/null
+run "home dirs" ls -ld "$HOME" "$HOME/.config" "$HOME/.cache" "$HOME/.local" "$HOME/.local/share" "$HOME/Desktop" 2>/dev/null
+if touch "$HOME/.cache/.nvazen-doctor-test" 2>/dev/null; then
+  rm -f "$HOME/.cache/.nvazen-doctor-test"
+  echo "WRITE TEST: OK ($HOME/.cache)"
+else
+  echo "WRITE TEST: FAILED ($HOME/.cache)"
+fi
+if touch "$HOME/.config/.nvazen-doctor-test" 2>/dev/null; then
+  rm -f "$HOME/.config/.nvazen-doctor-test"
+  echo "WRITE TEST: OK ($HOME/.config)"
+else
+  echo "WRITE TEST: FAILED ($HOME/.config)"
+fi
+run "home top" ls -la "$HOME" 2>/dev/null
+
+sec "HARDWARE / GRAPHICS"
+run "cpu" bash -c "lscpu 2>/dev/null | grep -E 'Model name|Socket|CPU\(s\)|Architecture'" 
+run "flags (sse4_2/avx2)" bash -c "lscpu 2>/dev/null | sed -n 's/^Flags:[[:space:]]*//p' | tr ' ' '\n' | grep -E '^(sse4_1|sse4_2|avx|avx2|popcnt)$' | sort -u | tr '\n' ' '; echo"
+run "memory" free -h
+run "block devices" lsblk -o NAME,SIZE,TYPE,FSTYPE,MOUNTPOINTS 2>/dev/null
+run "gpu" bash -c "lspci 2>/dev/null | grep -Ei 'vga|3d|display' || echo '(lspci unavailable)'"
+run "dri" ls -la /dev/dri 2>/dev/null
+
+sec "ICON THEMES"
+echo -n "kdeglobals [Icons] Theme = "
+if have kreadconfig6; then
+  kreadconfig6 --file kdeglobals --group Icons --key Theme 2>/dev/null || echo "(read failed)"
+else
+  echo "(kreadconfig6 missing)"
+fi
+run "theme dirs" ls -ld /usr/share/icons/Fluent* /usr/share/icons/breeze* /usr/share/icons/hicolor 2>/dev/null
+for d in Fluent-dark/scalable/apps Fluent-dark/256/apps Fluent-dark/16/status Fluent/scalable/apps Fluent/256/apps; do
+  if [ -d "/usr/share/icons/$d" ]; then echo "OK   /usr/share/icons/$d"; else echo "MISS /usr/share/icons/$d"; fi
+done
+run "user theme dirs" ls -ld "$HOME/.local/share/icons/Fluent"* 2>/dev/null
+run "broken links under Fluent-dark" bash -c "find /usr/share/icons/Fluent-dark -xtype l 2>/dev/null | wc -l"
+run "qt svg iconengine" ls -la /usr/lib/qt6/plugins/iconengines/ 2>/dev/null
+
+sec "FILE INDEXING (BALOO)"
+if have kreadconfig6; then
+  echo -n "baloofilerc [Basic Settings] Indexing-Enabled = "
+  kreadconfig6 --file baloofilerc --group "Basic Settings" --key Indexing-Enabled 2>/dev/null || echo "(read failed)"
+fi
+run "baloofilerc" cat "$HOME/.config/baloofilerc" 2>/dev/null
+run "balooctl status" balooctl6 status
+run "kde-baloo user service" bash -c "systemctl --user status kde-baloo.service --no-pager -l 2>&1 | head -30"
+run "kde-baloo journal" bash -c "journalctl --user -b -u kde-baloo.service --no-pager 2>&1 | tail -40"
+
+sec "BROWSERS"
+run "which firefox" bash -c "command -v firefox; readlink -f \"\$(command -v firefox)\" 2>/dev/null"
+run "firefox version" firefox --version
+run "firefox user dirs" bash -c "ls -ld ~/.mozilla ~/.cache/mozilla 2>/dev/null"
+run "azenium files" bash -c "ls -la /opt/nvazen/azenium/main.py /usr/local/bin/azenium /usr/share/applications/azenium.desktop 2>/dev/null"
+run "azenium user dirs" bash -c "ls -ld ~/.local/share/azenium ~/.cache/azenium 2>/dev/null"
+run "QtWebEngine import" bash -c "python3 -c 'import PyQt6.QtCore as c; from PyQt6.QtWebEngineWidgets import QWebEngineView; print(\"Qt\", c.QT_VERSION_STR, \"PyQt\", c.PYQT_VERSION_STR, \"QtWebEngine import OK\")'"
+run "browser journal" bash -c "journalctl --user -b --no-pager 2>&1 | grep -iE 'firefox|azenium|qtwebengine|webengine' | grep -vE 'dsh-subprocess|node_modules' | tail -60"
+
+sec "FAILED SERVICES / ERRORS"
+run "system failed units" bash -c "systemctl --failed --no-pager 2>&1 | head -30"
+run "user failed units" bash -c "systemctl --user --failed --no-pager 2>&1 | head -30"
+run "system errors (this boot)" bash -c "journalctl -b -p 3 --no-pager 2>&1 | tail -80"
+run "user errors (this boot)" bash -c "journalctl --user -b -p 3 --no-pager 2>&1 | tail -80"
+
+sec "KEY PACKAGES"
+if have pacman; then
+  pacman -Q 2>/dev/null | grep -E '^(plasma-desktop|plasma-workspace|plasma-login-manager|kwin|kwin6|baloo|krunner|breeze-icons|breeze|hicolor-icon-theme|qt6-svg|qt6-webengine|python-pyqt6|python-pyqt6-webengine|firefox|dolphin|konsole|kio-extras) '
+else
+  echo "(pacman missing)"
+fi
+
+sec "OPTIONAL: /opt/nvazen unreadable files"
+run "unreadable count" bash -c "find /opt/nvazen -type f ! -perm -004 2>/dev/null | wc -l"
+
+echo ""
+echo "Done. Report saved to: $OUT"

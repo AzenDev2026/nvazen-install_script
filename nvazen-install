@@ -254,6 +254,9 @@ for b in archive-manager/archive-manager azen-sandbox/azen-sandbox naap/freeze-m
   chmod +x "/mnt$INSTALL_BASE/$b" 2>/dev/null || true
 done
 
+# 源文件里可能带 600（用户私有）权限，装到 /opt/nvazen 后普通用户读不了
+chmod -R a+rX "/mnt$INSTALL_BASE"
+
 # --- 图标 ---
 cp -a "/mnt$INSTALL_BASE/deepterminal/deepterm.png" /mnt/usr/share/pixmaps/deepterminal.png 2>/dev/null || true
 if [[ -d "/mnt$INSTALL_BASE/azenium/assets/icons/hicolor" ]]; then
@@ -595,15 +598,37 @@ grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=NVaze
 grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo "GRUB_DISABLE_OS_PROBER=false" >> /etc/default/grub
 grub-mkconfig -o /boot/grub/grub.cfg
 
+# 家目录归属：这些文件是在 Live 环境（root）里写进 /mnt/home 的，而 Live
+# 里并没有 $USERNAME 用户——在 Live 里 chown 会静默失败，装好的系统家目录
+# 全是 root 的（浏览器建不了 profile、Baloo 写不了索引）。
+# 必须在 chroot 里、useradd 之后执行（2026-12-19 根因修复）。
+chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}"
+chmod -R u+rwX "/home/${USERNAME}"
+if [[ "\$(stat -c '%U' "/home/${USERNAME}")" != "${USERNAME}" ]]; then
+  echo "错误：/home/${USERNAME} 归属不是 ${USERNAME}" >&2
+  exit 1
+fi
+echo "OK   用户目录归属 -> ${USERNAME}"
+if runuser -u "${USERNAME}" -- test -w "/home/${USERNAME}"; then
+  echo "OK   用户目录可写"
+else
+  echo "错误：/home/${USERNAME} 不可写" >&2
+  exit 1
+fi
+
 update-desktop-database /usr/share/applications 2>/dev/null || true
 CHROOT_EOF
 
 # ============================================================
 #  D. 收尾：用户目录归属 + 依赖验证
 # ============================================================
-log "修正用户目录归属..."
-chown -R "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
-chown "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
+log "验证用户目录归属..."
+arch-chroot /mnt /bin/bash -c '
+  U="$1"
+  owner=$(stat -c "%U" "/home/$U")
+  if [ "$owner" = "$U" ]; then echo "OK   用户目录归属 -> $U"; else echo "WARN 用户目录归属仍是 $owner"; fi
+  if runuser -u "$U" -- test -w "/home/$U/.config"; then echo "OK   用户目录可写"; else echo "WARN 用户目录不可写"; fi
+' _ "$USERNAME" 2>&1 | tee -a "$LOG_FILE" || warn "用户目录验证执行失败"
 
 log "验证 Azen 应用依赖..."
 arch-chroot /mnt /bin/bash -c '

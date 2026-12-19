@@ -196,6 +196,7 @@ dolphin konsole kate ark gwenview okular kcalc kio-extras \
 firefox noto-fonts noto-fonts-cjk noto-fonts-emoji \
 python-pyqt6 python-pyqt6-webengine python-pyte python-psutil \
 ktexteditor kparts kio kdeconnect \
+baloo baloo-widgets krunner \
 pipewire pipewire-pulse wireplumber bluez bluez-utils alsa-utils cups \
 xdg-user-dirs xdg-utils unzip zip 7zip curl wget"
 [[ "$FS_TYPE" == "btrfs" ]] && PKGS="$PKGS btrfs-progs"
@@ -330,7 +331,7 @@ mkdir -p "$UH/.config" "$UH/.local/bin" "$UD" "$UH/.icons" "$UH/assets" \
          /mnt/usr/share/icons/hicolor /mnt/usr/local/bin /mnt/etc
 
 mkdir -p "/mnt$INSTALL_BASE"
-for app in deepterminal azenium archive-manager procmanager naap nvazen-update-gui; do
+for app in deepterminal azenium archive-manager procmanager naap nvazen-update-gui nvazen-id; do
   if [[ -d "$PAYLOAD/apps/$app" ]]; then
     rm -rf "/mnt$INSTALL_BASE/$app"
     cp -a "$PAYLOAD/apps/$app" "/mnt$INSTALL_BASE/$app"
@@ -345,6 +346,32 @@ for b in archive-manager/archive-manager naap/freeze-manager \
          nvazen-update-gui/nvazen-update; do
   chmod +x "/mnt$INSTALL_BASE/$b" 2>/dev/null || true
 done
+
+# 源文件里有些是 600（用户私有文件）；cp -a 到 /opt/nvazen 后属 root，
+# 普通用户读不了 → Azenium 等应用会静默启动失败（2026-12-19 修复）。
+chmod -R a+rX "/mnt$INSTALL_BASE"
+
+# --- nvazen-id（WinVer 风格版本信息弹窗）---
+if [[ -d "/mnt$INSTALL_BASE/nvazen-id" ]]; then
+  install -m755 "/mnt$INSTALL_BASE/nvazen-id/nvazen-id" /mnt/usr/local/bin/nvazen-id
+  mkdir -p /mnt/usr/share/nvazen-id/assets
+  install -m644 "/mnt$INSTALL_BASE/nvazen-id/conf.txt" /mnt/usr/share/nvazen-id/conf.txt
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/." /mnt/usr/share/nvazen-id/assets/
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/nvazen-id.png" /mnt/usr/share/pixmaps/nvazen-id.png
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/nvazen-id-ltsc.png" /mnt/usr/share/pixmaps/nvazen-id-ltsc.png
+  install -m644 "/mnt$INSTALL_BASE/nvazen-id/nvazen-id.desktop" /mnt/usr/share/applications/nvazen-id.desktop
+  log "  ✓ nvazen-id（/usr/local/bin/nvazen-id）"
+else
+  warn "  ✗ nvazen-id 不在 payload 中，跳过"
+fi
+
+# --- nvazen-doctor（一键诊断：家目录权限 / 图标 / 索引 / 浏览器）---
+if [[ -x /usr/local/bin/nvazen-doctor ]]; then
+  install -m755 /usr/local/bin/nvazen-doctor /mnt/usr/local/bin/nvazen-doctor
+  log "  ✓ nvazen-doctor（/usr/local/bin/nvazen-doctor）"
+else
+  warn "  ✗ nvazen-doctor 未内置到 Live 环境"
+fi
 
 # --- 图标 ---
 cp -a "/mnt$INSTALL_BASE/deepterminal/deepterm.png" /mnt/usr/share/pixmaps/deepterminal.png 2>/dev/null || true
@@ -552,6 +579,26 @@ text/html=azenium.desktop
 inode/directory=org.azendev.ArchiveManager.desktop;org.kde.dolphin.desktop;
 MIME
 
+# --- 文件搜索 / 索引（2026-12-19）---
+# kde-baloo.service 的 ExecCondition 必须看到 Indexing-Enabled=true 才会启动。
+# 默认值虽是 true，这里显式写死；只索引文件名，老机器上更轻。
+cat > "$UH/.config/baloofilerc" <<'BALOO'
+[Basic Settings]
+Indexing-Enabled=true
+
+[General]
+only basic indexing=true
+BALOO
+# Azen Search / KRunner 的文件搜索 runner
+cat > "$UH/.config/krunnerrc" <<'KRUNNER'
+[Plugins]
+baloosearchEnabled=true
+KRUNNER
+# 让 Baloo 随 Plasma 用户会话启动，不用等 D-Bus 按需激活
+mkdir -p "$UH/.config/systemd/user/graphical-session.target.wants"
+ln -sf /usr/lib/systemd/user/kde-baloo.service \
+       "$UH/.config/systemd/user/graphical-session.target.wants/kde-baloo.service"
+
 # 开始菜单按钮自定义图片（customButtonImage 引用）
 mkdir -p "$UH/assets"
 cp -a "$PAYLOAD/plasma/menu-button/." "$UH/assets/" 2>/dev/null || true
@@ -594,6 +641,23 @@ cp -a "$PAYLOAD/plasma/aurorae/." /mnt/usr/share/aurorae/
 mkdir -p "$UD/sounds" /mnt/usr/share/sounds
 cp -a "$PAYLOAD/plasma/sounds/." "$UD/sounds/"
 cp -a "$PAYLOAD/plasma/sounds/." /mnt/usr/share/sounds/
+
+# 系统级主题/图标由 root 持有，普通用户必须能读（挡住 600 权限文件）
+for d in /mnt/usr/share/icons /mnt/usr/share/plasma/desktoptheme \
+         /mnt/usr/share/plasma/look-and-feel /mnt/usr/share/color-schemes \
+         /mnt/usr/share/aurorae /mnt/usr/share/sounds \
+         /mnt/usr/share/wallpapers/nvazen; do
+  [[ -d "$d" ]] && chmod -R a+rX "$d"
+done
+
+# 图标主题自检：Fluent-dark 的 scalable/256/16-status 等是指向 Fluent 的
+# 符号链接；只带 Fluent-dark 会全部断链 → 应用图标大面积消失（2026-12-19 根因）。
+if [[ -d /mnt/usr/share/icons/Fluent-dark/scalable/apps && \
+      -d /mnt/usr/share/icons/Fluent/scalable/apps ]]; then
+  log "  ✓ 图标主题 Fluent-dark + Fluent 完整"
+else
+  warn "  ✗ 图标主题不完整：缺少 /usr/share/icons/Fluent（Fluent-dark 的符号链接会断）"
+fi
 
 # os-release 品牌标识
 cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
@@ -725,6 +789,24 @@ systemctl enable cups.socket 2>/dev/null || true
 # 说明：正常版曾经把 IgnorePkg 插在 [core] 段里（pacman 只警告、不生效）。
 # LTSC 不锁内核/glibc，避免 Rolling 下的 partial upgrade 风险。
 
+# 家目录归属：这些文件是在 Live 环境（root）里写进 /mnt/home 的，而 Live
+# 里并没有 $USERNAME 用户——在 Live 里 chown 会静默失败，装好的系统家目录
+# 全是 root 的（浏览器建不了 profile、Baloo 写不了索引）。
+# 必须在 chroot 里、useradd 之后执行（2026-12-19 根因修复）。
+chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}"
+chmod -R u+rwX "/home/${USERNAME}"
+if [[ "\$(stat -c '%U' "/home/${USERNAME}")" != "${USERNAME}" ]]; then
+  echo "错误：/home/${USERNAME} 归属不是 ${USERNAME}" >&2
+  exit 1
+fi
+echo "OK   用户目录归属 -> ${USERNAME}"
+if runuser -u "${USERNAME}" -- test -w "/home/${USERNAME}"; then
+  echo "OK   用户目录可写"
+else
+  echo "错误：/home/${USERNAME} 不可写" >&2
+  exit 1
+fi
+
 if [[ "$FS_TYPE" == "btrfs" ]]; then
   sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block filesystems keyboard fsck)/' /etc/mkinitcpio.conf
 fi
@@ -741,9 +823,14 @@ CHROOT_EOF
 # ============================================================
 #  D. 收尾：用户目录归属 + 依赖验证
 # ============================================================
-log "修正用户目录归属..."
-chown -R "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
-chown "$USERNAME":"$USERNAME" "$UH" 2>/dev/null || true
+log "验证用户目录归属..."
+arch-chroot /mnt /bin/bash -c '
+  U="$1"
+  owner=$(stat -c "%U" "/home/$U")
+  if [ "$owner" = "$U" ]; then echo "OK   用户目录归属 -> $U"; else echo "WARN 用户目录归属仍是 $owner"; fi
+  if runuser -u "$U" -- test -w "/home/$U/.config"; then echo "OK   用户目录可写"; else echo "WARN 用户目录不可写"; fi
+  if runuser -u "$U" -- test -r /opt/nvazen/azenium/main.py; then echo "OK   Azenium 源码用户可读"; else echo "WARN Azenium 源码用户不可读"; fi
+' _ "$USERNAME" 2>&1 | tee -a "$LOG_FILE" || warn "用户目录验证执行失败"
 
 log "验证 Azen 应用依赖..."
 arch-chroot /mnt /bin/bash -c '
@@ -781,10 +868,49 @@ arch-chroot /mnt /bin/bash -c '
   for p in dolphin konsole kate ark gwenview okular kcalc firefox systemsettings; do
     pacman -Qq "$p" >/dev/null 2>&1 && echo "OK   基础应用 $p" || echo "WARN 基础应用 $p 未安装"
   done
+  if [ -x /usr/local/bin/nvazen-id ] && [ -f /usr/share/nvazen-id/conf.txt ]; then
+    echo "OK   nvazen-id：$(/usr/local/bin/nvazen-id --text 2>/dev/null | tr '\n' ' ')"
+  else
+    echo "WARN nvazen-id 未安装"
+  fi
+  if [ -d /usr/share/icons/Fluent-dark/scalable/apps ] && [ -d /usr/share/icons/Fluent/scalable/apps ]; then
+    echo "OK   图标主题 Fluent-dark + Fluent"
+  else
+    echo "WARN 图标主题缺 Fluent（Fluent-dark 符号链接会断）"
+  fi
 ' 2>&1 | tee -a "$LOG_FILE" || warn "桌面验证执行失败"
 log "  ✓ 桌面快捷方式：$(find "$UH/Desktop" -maxdepth 1 -name '*.desktop' 2>/dev/null | wc -l) 个"
 
+log "验证文件索引与浏览器..."
+arch-chroot /mnt /bin/bash -c '
+  U="$1"
+  if grep -q "^Indexing-Enabled=true" "/home/$U/.config/baloofilerc" 2>/dev/null; then
+    echo "OK   Baloo 文件索引已启用"
+  else
+    echo "WARN baloofilerc 未启用索引"
+  fi
+  if [ -L "/home/$U/.config/systemd/user/graphical-session.target.wants/kde-baloo.service" ]; then
+    echo "OK   kde-baloo.service 随会话启动"
+  else
+    echo "WARN kde-baloo.service 未启用"
+  fi
+  if runuser -u "$U" -- python3 -c "from PyQt6.QtWebEngineWidgets import QWebEngineView" 2>/dev/null; then
+    echo "OK   用户态 QtWebEngine 可导入"
+  else
+    echo "WARN 用户态 QtWebEngine 导入失败"
+  fi
+  if runuser -u "$U" -- firefox --version >/dev/null 2>&1; then
+    echo "OK   用户态 Firefox 可执行"
+  else
+    echo "WARN 用户态 Firefox 无法执行"
+  fi
+  bad=$(find /opt/nvazen -type f ! -perm -004 2>/dev/null | wc -l)
+  if [ "$bad" -eq 0 ]; then echo "OK   /opt/nvazen 所有文件用户可读"; else echo "WARN /opt/nvazen 有 $bad 个文件用户不可读"; fi
+' _ "$USERNAME" 2>&1 | tee -a "$LOG_FILE" || warn "索引/浏览器验证执行失败"
+
 log "清理并完成..."
+# 安装日志留一份在目标盘，重启后还能排查（之前只在失败时保存）
+install -Dm644 "$LOG_FILE" /mnt/var/log/nvazen-install.log 2>/dev/null || true
 # 目标盘上的 pacman 包缓存装完就没用了（LTSC 全套约 4.5G），别占着磁盘
 if [[ -d /mnt/var/cache/pacman/pkg ]]; then
   _freed=$(du -sh /mnt/var/cache/pacman/pkg 2>/dev/null | cut -f1 || echo '?')

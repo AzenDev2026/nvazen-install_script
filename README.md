@@ -16,6 +16,7 @@ This repository contains the components that run inside the NVazen live ISO:
 | `nvazen-gui` | Rolling | Windows 11 OOBE-style graphical front end (Python + PyQt6). |
 | `nvazen-install-ltsc` | LTSC | Core engine for the LTSC edition (2026.12.12+). Online-only; installs a complete KDE base desktop, not just the Azen apps. |
 | `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically). |
+| `nvazen-doctor-ltsc` | LTSC | Read-only diagnostic helper, installed as `/usr/local/bin/nvazen-doctor`. Writes one report covering home ownership, icon themes, file indexing, browsers, failed units and key package versions. |
 | `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
 
 ## Two editions
@@ -50,7 +51,8 @@ This repository contains the components that run inside the NVazen live ISO:
 - **Guarded upgrades** (rolling installer) — pins the kernel, glibc, pacman, and other base packages
   in `pacman.conf`, so regular updates cannot break the installed system.
 - **Logging** — the full installation transcript is written to
-  `/tmp/nvazen-install.log`.
+  `/tmp/nvazen-install.log`. The LTSC installer also copies it to the target
+  as `/var/log/nvazen-install.log` so it survives a reboot.
 
 ## LTSC edition (2026.12.12+)
 
@@ -77,6 +79,31 @@ system is different from the rolling one:
 - **Verification output.** The installer prints the final dependency check,
   the login-manager target, the missing base apps and the desktop shortcut count
   to `/tmp/nvazen-install.log`.
+
+## 2026-12-19 fixes
+
+- **Home ownership (critical).** Both installers used to `chown` the new user's
+  home from the **live** environment, where that user does not exist. The error
+  was swallowed by `2>/dev/null || true`, so every installed home stayed owned
+  by root. Browsers could not create profiles (Firefox prints
+  `Could not find profile folder`, QtWebEngine fails to create its cache and
+  exits without a window), Baloo could not write its index, and KDE could not
+  write caches. The chown now runs inside the chroot after `useradd`, followed
+  by owner and writability assertions that abort the install on failure.
+- **Icon theme.** The LTSC payload now bundles the `Fluent` theme next to
+  `Fluent-dark`. `Fluent-dark`'s `scalable`, `256` and several size/category
+  directories are symlinks into `Fluent`; without it most application icons
+  disappear on the target machine.
+- **Payload permissions.** Payload files are normalised to world-readable before
+  packaging (some source files are 0600, which left the installed apps
+  unreadable to the target user), and the installers re-apply `chmod -R a+rX`
+  after deployment.
+- **File indexing.** The LTSC installer now explicitly enables Baloo
+  (`baloofilerc` with `Indexing-Enabled=true`, `krunnerrc` with
+  `baloosearchEnabled=true`, and `kde-baloo.service` enabled in the user session)
+  and lists `baloo`, `baloo-widgets` and `krunner` in the package set.
+- **Diagnostics.** `nvazen-doctor-ltsc` is deployed as `/usr/local/bin/nvazen-doctor`.
+  It only writes the report file and is safe to run on an installed system.
 
 `nvazen-gui-ltsc` is the matching wizard: same three-step flow (language →
 network → disk), but the network page keeps retrying every six seconds and the
