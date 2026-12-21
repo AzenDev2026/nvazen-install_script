@@ -162,7 +162,8 @@ The core engine then:
    the bundled offline repository when available, otherwise from the fastest
    reachable Arch mirror.
 5. Deploys the bundled Azen applications to `/opt/nvazen`.
-6. Applies the full Plasma layout and a random wallpaper.
+6. Applies the Plasma layout and wallpapers (LTSC defaults to `new-wave.png`;
+   the rolling installer still picks one of its wallpapers at random).
 7. Configures the system inside `arch-chroot` (locale, users, sudo, services,
    initramfs, GRUB).
 8. Verifies application dependencies and cleans up.
