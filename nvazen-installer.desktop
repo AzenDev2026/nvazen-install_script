@@ -1,7 +1,9 @@
 [Desktop Entry]
 Type=Application
 Name=NVazen Installer
+Name[zh_CN]=NVazen 安装程序
 Comment=Start NVazen Installation GUI
+Comment[zh_CN]=启动 NVazen 安装程序
 Exec=/usr/local/bin/nvazen-gui
 Icon=system-software-install
 Terminal=false

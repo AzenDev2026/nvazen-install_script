@@ -10,11 +10,22 @@
 安装核心为 /usr/local/bin/nvazen-install（环境变量传参）。
 """
 
+import json
 import os
 import subprocess
 import sys
 
-from PyQt6.QtCore import QLockFile, QProcess, QProcessEnvironment, Qt, QThread, QTimer, pyqtSignal
+from PyQt6.QtCore import (
+    QLibraryInfo,
+    QLockFile,
+    QProcess,
+    QProcessEnvironment,
+    Qt,
+    QThread,
+    QTimer,
+    QTranslator,
+    pyqtSignal,
+)
 from PyQt6.QtGui import QFont, QIcon, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
@@ -135,6 +146,34 @@ def t(lang: str, zh: str, en: str) -> str:
     return zh if lang == "zh" else en
 
 
+TIMEZONES = [
+    ("Australia/Sydney", "澳大利亚/悉尼"),
+    ("Australia/Melbourne", "澳大利亚/墨尔本"),
+    ("Australia/Perth", "澳大利亚/珀斯"),
+    ("Asia/Shanghai", "亚洲/上海"),
+    ("Asia/Tokyo", "亚洲/东京"),
+    ("Europe/London", "欧洲/伦敦"),
+    ("America/New_York", "美洲/纽约"),
+    ("UTC", "协调世界时（UTC）"),
+]
+
+LOCALES = [
+    ("en_US.UTF-8", "English (United States)"),
+    ("zh_CN.UTF-8", "简体中文（中国）"),
+]
+
+
+def human_size(num: int) -> str:
+    value = float(num)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if value < 1024 or unit == "PiB":
+            if unit == "B":
+                return f"{int(value)} {unit}"
+            return f"{value:.1f} {unit}"
+        value /= 1024
+    return f"{value:.1f} PiB"
+
+
 class NetThread(QThread):
     """后台执行网络命令（nmcli / ping），避免卡住界面。"""
 
@@ -196,6 +235,16 @@ class InstallerWindow(QMainWindow):
         self.proc: QProcess | None = None
         self.wifi_iface = ""
         self.networks: list[tuple[str, str, str]] = []
+        # Installation choices (2026-12-21: kernel + existing-partition install)
+        self._kernel = "linux-lts"
+        self._part_mode = "auto"
+        self._efi_part = ""
+        self._root_part = ""
+        self._swap_part = ""
+        self.partitions: list[dict] = []
+        self._part_by_path: dict[str, dict] = {}
+        self.back_buttons: list[QPushButton] = []
+        self._qt_translator: QTranslator | None = None
         # 网络页停留期间每 6 秒自动重试一次，插上网线/连上 WiFi 后自动放行
         self.net_timer = QTimer(self)
         self.net_timer.setInterval(6000)
@@ -302,8 +351,9 @@ class InstallerWindow(QMainWindow):
         bar = QHBoxLayout()
         btn = QPushButton("‹")
         btn.setProperty("back", True)
-        btn.setToolTip("Back")
+        btn.setToolTip(t(self.lang, "返回", "Back"))
         btn.clicked.connect(back_cb)
+        self.back_buttons.append(btn)
         bar.addWidget(btn)
         bar.addStretch(1)
         page_layout = page.layout()
@@ -330,10 +380,10 @@ class InstallerWindow(QMainWindow):
         brand = QLabel("NVazen LTSC")
         brand.setProperty("brand", True)
         brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lang_title = QLabel("欢迎使用 NVazen Linux LTSC 安装器")
+        self.lang_title = QLabel("NVazen Linux LTSC 安装程序 / Setup")
         self.lang_title.setProperty("title", True)
         self.lang_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.lang_sub = QLabel("Welcome to the NVazen Linux setup")
+        self.lang_sub = QLabel("选择你的语言 / Choose your language")
         self.lang_sub.setProperty("sub", True)
         self.lang_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lay.addWidget(brand)
@@ -450,15 +500,66 @@ class InstallerWindow(QMainWindow):
         lay.addWidget(title)
         lay.addSpacing(6)
         lay.addWidget(warn)
-        lay.addSpacing(18)
+        lay.addSpacing(10)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
+        mode_row = QHBoxLayout()
+        self.rb_mode_auto = QRadioButton()
+        self.rb_mode_manual = QRadioButton()
+        self.rb_mode_auto.setChecked(True)
+        mode_group = QButtonGroup(self)
+        mode_group.addButton(self.rb_mode_auto)
+        mode_group.addButton(self.rb_mode_manual)
+        mode_row.addWidget(self.rb_mode_auto)
+        mode_row.addSpacing(28)
+        mode_row.addWidget(self.rb_mode_manual)
+        mode_row.addStretch(1)
+        lay.addLayout(mode_row)
+        lay.addSpacing(14)
+
+        self.disk_scroll = QScrollArea()
+        self.disk_scroll.setWidgetResizable(True)
         container = QWidget()
         self.disk_grid = QGridLayout(container)
         self.disk_grid.setSpacing(12)
-        scroll.setWidget(container)
-        lay.addWidget(scroll, 1)
+        self.disk_scroll.setWidget(container)
+        lay.addWidget(self.disk_scroll, 1)
+
+        # Existing-partition install controls (2026-12-21)
+        self.part_card = QFrame()
+        self.part_card.setProperty("card", True)
+        pgrid = QGridLayout(self.part_card)
+        pgrid.setContentsMargins(24, 20, 24, 20)
+        pgrid.setHorizontalSpacing(16)
+        pgrid.setVerticalSpacing(12)
+
+        self.lb_efi = QLabel()
+        self.lb_root = QLabel()
+        self.lb_swap = QLabel()
+        for lb in (self.lb_efi, self.lb_root, self.lb_swap):
+            lb.setProperty("field", True)
+        self.cb_efi = QComboBox()
+        self.cb_root = QComboBox()
+        self.cb_swap = QComboBox()
+        for cb in (self.cb_efi, self.cb_root, self.cb_swap):
+            cb.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumWidth(320)
+        self.part_hint = QLabel()
+        self.part_hint.setProperty("sub", True)
+        self.part_hint.setWordWrap(True)
+        self.part_refresh = QPushButton()
+
+        pgrid.addWidget(self.lb_efi, 0, 0)
+        pgrid.addWidget(self.cb_efi, 0, 1)
+        pgrid.addWidget(self.lb_root, 1, 0)
+        pgrid.addWidget(self.cb_root, 1, 1)
+        pgrid.addWidget(self.lb_swap, 2, 0)
+        pgrid.addWidget(self.cb_swap, 2, 1)
+        pgrid.addWidget(self.part_hint, 3, 0, 1, 2)
+        pgrid.addWidget(self.part_refresh, 4, 0)
+        pgrid.setColumnStretch(1, 1)
+        pgrid.setRowStretch(5, 1)
+        self.part_card.setVisible(False)
+        lay.addWidget(self.part_card, 1)
 
         nav = QHBoxLayout()
         self.disk_back = QPushButton()
@@ -471,6 +572,8 @@ class InstallerWindow(QMainWindow):
 
         self.disk_back.clicked.connect(lambda: self.stack.setCurrentIndex(self.PAGE_NETWORK))
         self.disk_next.clicked.connect(self._disk_next)
+        self.rb_mode_auto.toggled.connect(self._disk_mode_changed)
+        self.part_refresh.clicked.connect(self._part_refresh)
         self.disk_cards: list[DiskCard] = []
         return page
 
@@ -503,21 +606,21 @@ class InstallerWindow(QMainWindow):
         self.ed_root.setEchoMode(QLineEdit.EchoMode.Password)
 
         self.cb_tz = QComboBox()
-        for tz in ("Australia/Sydney", "Australia/Melbourne", "Australia/Perth",
-                   "Asia/Shanghai", "Asia/Tokyo", "Europe/London",
-                   "America/New_York", "UTC"):
-            self.cb_tz.addItem(tz)
+        for tz, zh_name in TIMEZONES:
+            self.cb_tz.addItem(tz, tz)
         self.cb_locale = QComboBox()
-        self.cb_locale.addItems(["en_US.UTF-8", "zh_CN.UTF-8"])
+        for locale_code, display in LOCALES:
+            self.cb_locale.addItem(display, locale_code)
         self.cb_keymap = QComboBox()
         self.cb_keymap.addItems(["us", "uk", "de", "fr", "ru", "jp"])
 
         self.lb_host = QLabel(); self.lb_user = QLabel(); self.lb_pass = QLabel()
         self.lb_pass2 = QLabel(); self.lb_root = QLabel(); self.lb_fs = QLabel()
+        self.lb_kernel = QLabel()
         self.lb_tz = QLabel(); self.lb_locale = QLabel(); self.lb_keymap = QLabel()
         for lb in (self.lb_host, self.lb_user, self.lb_pass, self.lb_pass2,
-                   self.lb_root, self.lb_fs, self.lb_tz, self.lb_locale,
-                   self.lb_keymap):
+                   self.lb_root, self.lb_fs, self.lb_kernel, self.lb_tz,
+                   self.lb_locale, self.lb_keymap):
             lb.setProperty("field", True)
 
         form.addWidget(self.lb_host, 0, 0);   form.addWidget(self.ed_host, 0, 1)
@@ -537,9 +640,21 @@ class InstallerWindow(QMainWindow):
         fs_row.addWidget(self.rb_btrfs)
         fs_row.addStretch(1)
         form.addLayout(fs_row, 5, 1)
-        form.addWidget(self.lb_tz, 6, 0);     form.addWidget(self.cb_tz, 6, 1)
-        form.addWidget(self.lb_locale, 7, 0); form.addWidget(self.cb_locale, 7, 1)
-        form.addWidget(self.lb_keymap, 8, 0); form.addWidget(self.cb_keymap, 8, 1)
+        form.addWidget(self.lb_kernel, 6, 0)
+        kernel_row = QHBoxLayout()
+        self.rb_kernel_linux = QRadioButton("Linux")
+        self.rb_kernel_lts = QRadioButton("Linux LTS")
+        self.rb_kernel_lts.setChecked(True)
+        kernel_group = QButtonGroup(self)
+        kernel_group.addButton(self.rb_kernel_linux)
+        kernel_group.addButton(self.rb_kernel_lts)
+        kernel_row.addWidget(self.rb_kernel_linux)
+        kernel_row.addWidget(self.rb_kernel_lts)
+        kernel_row.addStretch(1)
+        form.addLayout(kernel_row, 6, 1)
+        form.addWidget(self.lb_tz, 7, 0);     form.addWidget(self.cb_tz, 7, 1)
+        form.addWidget(self.lb_locale, 8, 0); form.addWidget(self.cb_locale, 8, 1)
+        form.addWidget(self.lb_keymap, 9, 0); form.addWidget(self.cb_keymap, 9, 1)
         lay.addWidget(card)
         lay.addStretch(1)
 
@@ -638,12 +753,63 @@ class InstallerWindow(QMainWindow):
     # ==================================================================
     def _choose_lang(self, lang: str):
         self.lang = lang
+        self._install_qt_translator()
         self._retranslate()
+        # Default the installed system's locale to the UI language; it can
+        # still be changed on the configuration page.
+        idx = self.cb_locale.findData("zh_CN.UTF-8" if lang == "zh" else "en_US.UTF-8")
+        if idx >= 0:
+            self.cb_locale.setCurrentIndex(idx)
         self._enter_network_page()
         self.stack.setCurrentIndex(self.PAGE_NETWORK)
 
+    def _install_qt_translator(self):
+        """Load Qt's own Chinese translations (standard dialog buttons etc.)."""
+        app = QApplication.instance()
+        if app is None:
+            return
+        if self._qt_translator is not None:
+            app.removeTranslator(self._qt_translator)
+            self._qt_translator = None
+        if self.lang != "zh":
+            return
+        translations = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+        translator = QTranslator(self)
+        if translator.load(os.path.join(translations, "qtbase_zh_CN.qm")):
+            app.installTranslator(translator)
+            self._qt_translator = translator
+
+    def _refresh_choice_combos(self):
+        """Update timezone/locale labels for the selected UI language, keeping values."""
+        cur_tz = self.cb_tz.currentData()
+        self.cb_tz.blockSignals(True)
+        self.cb_tz.clear()
+        for tz, zh_name in TIMEZONES:
+            self.cb_tz.addItem(zh_name if self.lang == "zh" else tz, tz)
+        idx = self.cb_tz.findData(cur_tz)
+        if idx >= 0:
+            self.cb_tz.setCurrentIndex(idx)
+        self.cb_tz.blockSignals(False)
+
+        cur_locale = self.cb_locale.currentData()
+        self.cb_locale.blockSignals(True)
+        self.cb_locale.clear()
+        for code, _display in LOCALES:
+            if self.lang == "zh":
+                label = "简体中文（中国）" if code.startswith("zh") else "英语（美国）"
+            else:
+                label = "English (United States)" if code.startswith("en") else "Simplified Chinese (China)"
+            self.cb_locale.addItem(label, code)
+        idx = self.cb_locale.findData(cur_locale)
+        if idx >= 0:
+            self.cb_locale.setCurrentIndex(idx)
+        self.cb_locale.blockSignals(False)
+
     def _retranslate(self):
         L = self.lang
+        self.setWindowTitle(t(L, "NVazen LTSC 安装程序", "NVazen LTSC Setup"))
+        for btn in self.back_buttons:
+            btn.setToolTip(t(L, "返回", "Back"))
         self.lang_title.setText(t(L, "欢迎使用 NVazen Linux LTSC 安装器", "Welcome to the NVazen Linux LTSC setup"))
         self.lang_sub.setText(t(L, "选择你的语言以继续", "Choose your language to continue"))
         self.net_title.setText(t(L, "连接网络", "Let's connect you to a network"))
@@ -653,10 +819,19 @@ class InstallerWindow(QMainWindow):
         self.net_connect.setText(t(L, "连接", "Connect"))
         self.net_skip.setText(t(L, "跳过（不支持）", "Skip (unsupported)"))
         self.net_next.setText(t(L, "下一步", "Next"))
-        self.disk_title.setText(t(L, "选择安装磁盘", "Select target disk"))
-        self.disk_warn.setText(
-            t(L, "⚠ 所选磁盘的全部数据将被永久清除！", "⚠ ALL data on the selected disk will be erased!")
-        )
+        self.disk_title.setText(t(L, "选择安装位置", "Choose where to install"))
+        self.rb_mode_auto.setText(t(L, "擦除整个磁盘并自动分区", "Erase the entire disk and partition automatically"))
+        self.rb_mode_manual.setText(t(L, "使用现有分区（保留其他数据）", "Use existing partitions (keep other data)"))
+        self.lb_efi.setText(t(L, "EFI 系统分区", "EFI system partition"))
+        self.lb_root.setText(t(L, "根分区（/）", "Root partition (/)"))
+        self.lb_swap.setText(t(L, "交换分区（可选）", "Swap partition (optional)"))
+        self.part_hint.setText(t(
+            L,
+            "根分区（以及选中的交换分区）会被格式化；EFI 分区、其他分区和其中的数据会保留。",
+            "The root partition (and the selected swap partition) will be formatted; the EFI partition, other partitions and their data are kept.",
+        ))
+        self.part_refresh.setText(t(L, "刷新分区列表", "Refresh partitions"))
+        self._update_disk_warn()
         self.disk_back.setText(t(L, "返回", "Back"))
         self.disk_next.setText(t(L, "下一步", "Next"))
         self.cfg_title.setText(t(L, "用户与系统配置", "User & system configuration"))
@@ -665,7 +840,10 @@ class InstallerWindow(QMainWindow):
         self.lb_pass.setText(t(L, "用户密码", "User password"))
         self.lb_pass2.setText(t(L, "确认密码", "Confirm password"))
         self.lb_root.setText(t(L, "Root 密码（留空同用户）", "Root password (empty = same as user)"))
-        self.lb_fs.setText(t(L, "文件系统", "Filesystem"))
+        self.lb_fs.setText(t(L, "根分区文件系统", "Root filesystem"))
+        self.lb_kernel.setText(t(L, "内核", "Kernel"))
+        self.rb_kernel_linux.setText(t(L, "Linux（最新版）", "Linux (latest)"))
+        self.rb_kernel_lts.setText(t(L, "Linux LTS（长期支持）", "Linux LTS (long-term support)"))
         self.lb_tz.setText(t(L, "时区", "Time zone"))
         self.lb_locale.setText(t(L, "语言区域", "Locale"))
         self.lb_keymap.setText(t(L, "键盘布局", "Keyboard layout"))
@@ -678,6 +856,7 @@ class InstallerWindow(QMainWindow):
         self.prog_sub.setText(t(L, "这可能需要几分钟，请勿关闭电源", "This may take several minutes. Do not turn off the power."))
         self.prog_back.setText(t(L, "退出", "Exit"))
         self.prog_reboot.setText(t(L, "重启", "Reboot"))
+        self._refresh_choice_combos()
 
     # ------------------------------------------------------------------
     # 网络逻辑（强制环节）
@@ -848,6 +1027,7 @@ class InstallerWindow(QMainWindow):
             )
             return
         self._reload_disks()
+        self._disk_mode_changed()
         self.stack.setCurrentIndex(self.PAGE_DISK)
 
     # ------------------------------------------------------------------
@@ -883,9 +1063,7 @@ class InstallerWindow(QMainWindow):
             disks.append((device, size, model))
 
         if not disks:
-            self.disk_warn.setText(
-                t(self.lang, "⚠ 未检测到可安装的磁盘！", "⚠ No installable disk detected!")
-            )
+            self._update_disk_warn()
             return
 
         for i, (device, size, model) in enumerate(disks):
@@ -893,6 +1071,169 @@ class InstallerWindow(QMainWindow):
             card.clicked.connect(lambda c=card: self._pick_disk(c))
             self.disk_grid.addWidget(card, i // 2, i % 2)
             self.disk_cards.append(card)
+        self._update_disk_warn()
+
+    def _update_disk_warn(self):
+        if self.rb_mode_manual.isChecked():
+            self.disk_warn.setText(t(
+                self.lang,
+                "仅格式化所选根分区（以及交换分区）；EFI 分区和其他分区会保留。",
+                "Only the selected root partition (and swap partition) will be formatted; the EFI partition and other partitions are kept.",
+            ))
+        elif self.disk_cards:
+            self.disk_warn.setText(
+                t(self.lang, "⚠ 所选磁盘的全部数据将被永久清除！", "⚠ ALL data on the selected disk will be erased!")
+            )
+        else:
+            self.disk_warn.setText(
+                t(self.lang, "⚠ 未检测到可安装的磁盘！", "⚠ No installable disk detected!")
+            )
+
+    def _disk_mode_changed(self, _checked=False):
+        manual = self.rb_mode_manual.isChecked()
+        self.disk_scroll.setVisible(not manual)
+        self.part_card.setVisible(manual)
+        self._update_disk_warn()
+        if manual:
+            self._part_refresh()
+
+    @staticmethod
+    def _is_efi_partition(part: dict) -> bool:
+        parttype = (part.get("parttype") or "").lower()
+        return (
+            parttype in ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "ef", "ef00")
+            or "efi" in parttype
+        )
+
+    @staticmethod
+    def _list_partitions() -> list[dict]:
+        try:
+            out = subprocess.run(
+                [
+                    "lsblk", "-J", "-b", "-o",
+                    "NAME,TYPE,SIZE,FSTYPE,PARTTYPE,MOUNTPOINTS,MODEL,PKNAME",
+                ],
+                capture_output=True, text=True, timeout=10,
+            ).stdout
+            data = json.loads(out or "{}")
+        except Exception:
+            return []
+
+        result: list[dict] = []
+
+        def walk(nodes, disk_model: str = "", disk_name: str = "") -> None:
+            for node in nodes or []:
+                model = node.get("model") or disk_model
+                name = node.get("name") or ""
+                if node.get("type") == "part":
+                    mounts = [m for m in (node.get("mountpoints") or []) if m]
+                    pkname = node.get("pkname") or disk_name
+                    result.append({
+                        "name": name,
+                        "path": f"/dev/{name}",
+                        "size": int(node.get("size") or 0),
+                        "fstype": node.get("fstype") or "",
+                        "parttype": (node.get("parttype") or "").lower(),
+                        "mountpoints": mounts,
+                        "model": model,
+                        "pkname": pkname,
+                        "parent_disk": f"/dev/{pkname}" if pkname else "",
+                    })
+                walk(node.get("children") or [], model, name)
+
+        walk(data.get("blockdevices") or [])
+        result.sort(key=lambda p: p["path"])
+        return result
+
+    @staticmethod
+    def _fill_combo(combo: QComboBox, items: list[tuple[str, str]], placeholder: str = "") -> None:
+        combo.blockSignals(True)
+        combo.clear()
+        if placeholder:
+            combo.addItem(placeholder, "")
+        for label, value in items:
+            combo.addItem(label, value)
+        combo.blockSignals(False)
+
+    @staticmethod
+    def _select_combo_value(combo: QComboBox, value: str) -> None:
+        idx = combo.findData(value)
+        if idx >= 0:
+            combo.setCurrentIndex(idx)
+
+    def _part_label(self, part: dict) -> str:
+        label = f"{part['path']}  ·  {human_size(part['size'])}"
+        if part["fstype"]:
+            label += f"  ·  {part['fstype']}"
+        if part["mountpoints"]:
+            label += f"  ·  mounted: {', '.join(part['mountpoints'])}"
+        if part["model"]:
+            label += f"  ·  {part['model']}"
+        return label
+
+    def _part_refresh(self):
+        prev_efi = self.cb_efi.currentData()
+        prev_root = self.cb_root.currentData()
+        prev_swap = self.cb_swap.currentData()
+        self.partitions = self._list_partitions()
+        self._part_by_path = {p["path"]: p for p in self.partitions}
+
+        efi_parts = [p for p in self.partitions if p["fstype"].lower() == "vfat"]
+        efi_parts.sort(key=lambda p: (0 if self._is_efi_partition(p) else 1, -p["size"]))
+        if efi_parts:
+            self._fill_combo(
+                self.cb_efi,
+                [(self._part_label(p), p["path"]) for p in efi_parts],
+            )
+            self._select_combo_value(self.cb_efi, prev_efi or efi_parts[0]["path"])
+        else:
+            self._fill_combo(
+                self.cb_efi,
+                [],
+                t(self.lang, "未找到 FAT32 EFI 分区（请使用自动分区）",
+                  "No FAT32 EFI partition found (use automatic partitioning)"),
+            )
+
+        efi_path = self.cb_efi.currentData() or ""
+        root_parts = [p for p in self.partitions if p["fstype"].lower() != "vfat"]
+        root_parts.sort(key=lambda p: (0 if p["fstype"] in ("ext4", "btrfs", "xfs") else 1, -p["size"]))
+        if root_parts:
+            self._fill_combo(
+                self.cb_root,
+                [(self._part_label(p), p["path"]) for p in root_parts],
+            )
+            if prev_root and prev_root != efi_path and self.cb_root.findData(prev_root) >= 0:
+                self._select_combo_value(self.cb_root, prev_root)
+            else:
+                preferred = next(
+                    (p for p in root_parts
+                     if p["fstype"] in ("ext4", "btrfs", "xfs") and p["path"] != efi_path),
+                    None,
+                )
+                if preferred is None:
+                    preferred = next((p for p in root_parts if p["path"] != efi_path), root_parts[0])
+                self._select_combo_value(self.cb_root, preferred["path"])
+        else:
+            self._fill_combo(
+                self.cb_root,
+                [],
+                t(self.lang, "未找到可用分区（请使用自动分区）",
+                  "No usable partition found (use automatic partitioning)"),
+            )
+
+        swap_parts = [p for p in self.partitions if p["fstype"].lower() != "vfat"]
+        swap_parts.sort(key=lambda p: (0 if p["fstype"] == "swap" else 1, -p["size"]))
+        self._fill_combo(
+            self.cb_swap,
+            [(self._part_label(p), p["path"]) for p in swap_parts],
+            t(self.lang, "不使用交换分区", "No swap partition"),
+        )
+        if prev_swap and self.cb_swap.findData(prev_swap) >= 0:
+            self._select_combo_value(self.cb_swap, prev_swap)
+        else:
+            swap_default = next((p for p in swap_parts if p["fstype"] == "swap"), None)
+            if swap_default:
+                self._select_combo_value(self.cb_swap, swap_default["path"])
 
     def _pick_disk(self, card: DiskCard):
         self.selected_disk = card.device
@@ -900,12 +1241,50 @@ class InstallerWindow(QMainWindow):
             c.set_selected(c is card)
 
     def _disk_next(self):
-        if not self.selected_disk:
-            QMessageBox.warning(
-                self, t(self.lang, "提示", "Notice"),
-                t(self.lang, "请先选择一块磁盘", "Please select a disk first"),
-            )
-            return
+        if self.rb_mode_manual.isChecked():
+            root = self.cb_root.currentData() or ""
+            efi = self.cb_efi.currentData() or ""
+            swap = self.cb_swap.currentData() or ""
+            if not root or not efi:
+                QMessageBox.warning(
+                    self, t(self.lang, "提示", "Notice"),
+                    t(
+                        self.lang,
+                        "请先选择 EFI 分区和根分区。没有 EFI 分区时请改用「擦除整个磁盘并自动分区」。",
+                        "Choose an EFI partition and a root partition first. If there is no EFI partition, use automatic partitioning.",
+                    ),
+                )
+                return
+            if root == efi or (swap and swap in (root, efi)):
+                QMessageBox.warning(
+                    self, t(self.lang, "提示", "Notice"),
+                    t(self.lang, "EFI 分区、根分区和交换分区不能是同一个分区。",
+                      "The EFI, root and swap partitions must all be different."),
+                )
+                return
+            root_info = self._part_by_path.get(root)
+            if root_info is not None and root_info["size"] < 8 * 1024 * 1024 * 1024:
+                QMessageBox.warning(
+                    self, t(self.lang, "提示", "Notice"),
+                    t(self.lang, "根分区至少需要 8 GiB 空间。", "The root partition must be at least 8 GiB."),
+                )
+                return
+            self._part_mode = "manual"
+            self._root_part = root
+            self._efi_part = efi
+            self._swap_part = swap
+            self.selected_disk = (root_info or {}).get("parent_disk", "")
+        else:
+            if not self.selected_disk:
+                QMessageBox.warning(
+                    self, t(self.lang, "提示", "Notice"),
+                    t(self.lang, "请先选择一块磁盘", "Please select a disk first"),
+                )
+                return
+            self._part_mode = "auto"
+            self._efi_part = ""
+            self._root_part = ""
+            self._swap_part = ""
         if not os.path.isdir(PAYLOAD):
             QMessageBox.warning(
                 self, t(self.lang, "提示", "Notice"),
@@ -936,22 +1315,46 @@ class InstallerWindow(QMainWindow):
         self._host, self._user = host, user
         self._pass, self._root = p1, rootp or p1
         self._fs = "btrfs" if self.rb_btrfs.isChecked() else "ext4"
-        self._tz = self.cb_tz.currentText()
-        self._locale = self.cb_locale.currentText()
+        self._kernel = "linux" if self.rb_kernel_linux.isChecked() else "linux-lts"
+        self._tz = self.cb_tz.currentData() or self.cb_tz.currentText()
+        self._locale = self.cb_locale.currentData() or self.cb_locale.currentText()
         self._keymap = self.cb_keymap.currentText()
 
-        disk_desc = self.selected_disk
+        if self._kernel == "linux":
+            kernel_text = t(L, "Linux（最新版）", "Linux (latest)")
+        else:
+            kernel_text = t(L, "Linux LTS（长期支持）", "Linux LTS (long-term support)")
+
+        rows: list[tuple[str, str]] = []
+        if self._part_mode == "manual":
+            rows.append((t(L, "安装方式", "Install mode"), t(L, "使用现有分区", "Existing partitions")))
+            rows.append((t(L, "根分区", "Root partition"), self._root_part))
+            rows.append((t(L, "EFI 分区", "EFI partition"), self._efi_part))
+            rows.append((t(L, "交换分区", "Swap partition"), self._swap_part or t(L, "无", "None")))
+        else:
+            rows.append((t(L, "磁盘", "Disk"), self.selected_disk))
+            rows.append((t(L, "安装方式", "Install mode"), t(L, "擦除整盘并自动分区", "Erase disk and partition automatically")))
+        rows.extend([
+            (t(L, "根分区文件系统", "Root filesystem"), self._fs),
+            (t(L, "内核", "Kernel"), kernel_text),
+            (t(L, "主机名", "Hostname"), host),
+            (t(L, "用户名", "Username"), user),
+            (t(L, "时区", "Time zone"), self._tz),
+            (t(L, "语言区域", "Locale"), self._locale),
+        ])
+        rows_html = "".join(f"{label}: <b>{value}</b><br>" for label, value in rows)
+        if self._part_mode == "manual":
+            warning_text = t(
+                L,
+                "开始安装只会格式化根分区（以及交换分区）；EFI 分区和其他分区会保留。",
+                "Starting will format only the root partition (and the swap partition); the EFI partition and other partitions are kept.",
+            )
+        else:
+            warning_text = t(L, "开始安装将清空整个磁盘！", "Starting will erase the entire disk!")
         self.summary.setText(
             f"<p style='font-size:18px;color:#ffffff'>{t(L, '安装摘要', 'Summary')}</p>"
-            f"<p style='color:#d0d0d0'>"
-            f"{t(L, '磁盘', 'Disk')}: <b>{disk_desc}</b><br>"
-            f"{t(L, '文件系统', 'Filesystem')}: <b>{self._fs}</b><br>"
-            f"{t(L, '主机名', 'Hostname')}: <b>{host}</b><br>"
-            f"{t(L, '用户名', 'Username')}: <b>{user}</b><br>"
-            f"{t(L, '时区', 'Time zone')}: <b>{self._tz}</b><br>"
-            f"{t(L, '语言区域', 'Locale')}: <b>{self._locale}</b><br>"
-            f"</p>"
-            f"<p style='color:#ff8f8f'>{t(L, '开始安装将清空整个磁盘！', 'Starting will erase the entire disk!')}</p>"
+            f"<p style='color:#d0d0d0'>{rows_html}</p>"
+            f"<p style='color:#ff8f8f'>{warning_text}</p>"
         )
         self.stack.setCurrentIndex(self.PAGE_CONFIRM)
 
@@ -966,6 +1369,11 @@ class InstallerWindow(QMainWindow):
         env = QProcessEnvironment.systemEnvironment()
         for key, value in {
             "NV_TARGET_DISK": self.selected_disk,
+            "NV_PART_MODE": self._part_mode,
+            "NV_ROOT_PART": self._root_part,
+            "NV_EFI_PART": self._efi_part,
+            "NV_SWAP_PART": self._swap_part,
+            "NV_KERNEL": self._kernel,
             "NV_HOSTNAME": self._host,
             "NV_USERNAME": self._user,
             "NV_USER_PASS": self._pass,
@@ -1022,11 +1430,14 @@ class InstallerWindow(QMainWindow):
             )
             event.ignore()
             return
-        answer = QMessageBox.question(
-            self, t(self.lang, "退出安装器", "Exit installer"),
-            t(self.lang, "确定要退出安装器吗？", "Are you sure you want to exit the installer?"),
-        )
-        if answer == QMessageBox.StandardButton.Yes:
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(t(self.lang, "退出安装器", "Exit installer"))
+        box.setText(t(self.lang, "确定要退出安装器吗？", "Are you sure you want to exit the installer?"))
+        exit_btn = box.addButton(t(self.lang, "退出", "Exit"), QMessageBox.ButtonRole.YesRole)
+        box.addButton(t(self.lang, "取消", "Cancel"), QMessageBox.ButtonRole.NoRole)
+        box.exec()
+        if box.clickedButton() is exit_btn:
             event.accept()
         else:
             event.ignore()

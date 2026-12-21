@@ -14,8 +14,8 @@ This repository contains the components that run inside the NVazen live ISO:
 | --- | --- | --- |
 | `nvazen-install` | Rolling | Core installation engine (Bash, runs as root). Supports the bundled offline payload and online Arch mirrors. |
 | `nvazen-gui` | Rolling | Windows 11 OOBE-style graphical front end (Python + PyQt6). |
-| `nvazen-install-ltsc` | LTSC | Core engine for the LTSC edition (2026.12.12+). Online-only; installs a complete KDE base desktop, not just the Azen apps. |
-| `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically). |
+| `nvazen-install-ltsc` | LTSC | Core engine for the LTSC edition (2026.12.12+). Online-only; installs a complete KDE base desktop, not just the Azen apps. Supports choosing `linux` or `linux-lts` and either automatic whole-disk partitioning or existing partitions. |
+| `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically, kernel and partition-mode selection, complete Chinese UI). |
 | `nvazen-doctor-ltsc` | LTSC | Read-only diagnostic helper, installed as `/usr/local/bin/nvazen-doctor`. Writes one report covering home ownership, icon themes, file indexing, browsers, failed units and key package versions. |
 | `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
 
@@ -27,13 +27,17 @@ This repository contains the components that run inside the NVazen live ISO:
 | Network | Offline payload, or online mirrors as a fallback | **Online only** (probes 6 mirrors, drops stale ones, rotates on failure, retries 3x) |
 | Software | Full NVazen payload + complete Plasma layout | **Complete KDE base desktop** (Plasma, Dolphin, Konsole, Kate, Ark, Gwenview, Okular, kcalc, kio-extras, Firefox, fonts, printing/Bluetooth/audio) + Azen apps |
 | Login manager | SDDM | **Plasma Login** (`plasmalogin`) |
-| Desktop setup | Random wallpaper, full Plasma layout | Current wallpaper, 9 desktop shortcuts, 7 taskbar pins and 7 start-menu favorites, each filtered against what is actually installed |
-| Base | Arch `linux` | Arch `linux-lts` |
+| Desktop setup | Random wallpaper, full Plasma layout | `new-wave.png` wallpaper, desktop shortcuts and start-menu favorites filtered against what is actually installed; panel contains only NVazenMenu + Azen Search |
+| Base | Arch `linux` | Arch `linux` or `linux-lts` (selectable) |
 
 ## Features
 
-- **UEFI only** — GPT layout with a 512 MiB EFI system partition, a 4 GiB swap
-  partition, and a root partition that fills the rest of the disk.
+- **UEFI only** — automatic mode creates a GPT layout with a 512 MiB EFI system
+  partition, a 4 GiB swap partition and a root partition that fills the rest of
+  the disk; existing-partition mode formats only the chosen root (and optional
+  swap) and keeps the EFI partition and all other data.
+- **Kernel choice (LTSC)** — install either the latest `linux` kernel or
+  `linux-lts` (long-term support).
 - **ext4 or btrfs** — btrfs installs use separate `@` / `@home` subvolumes with
   zstd:3 compression and `noatime`.
 - **Offline-first** — when the ISO ships a bundled pacman repository and payload,
@@ -45,9 +49,12 @@ This repository contains the components that run inside the NVazen live ISO:
 - **Full Plasma layout** — restores the complete KDE Plasma configuration,
   color schemes, themes, plasmoids, cursors, sounds, and wallpapers.
 - **Random wallpaper** — one of three wallpapers is picked for every installation
-  (rolling installer only; the LTSC installer keeps the current wallpaper).
-- **Bilingual wizard** — English and Simplified Chinese, with Wi-Fi setup,
-  disk selection, an installation summary, a live log, and a reboot action.
+  (rolling installer only; the LTSC installer defaults to `new-wave.png`).
+- **Bilingual wizard** — complete English and Simplified Chinese UI (including
+  dialogs, tooltips and the installed system locale), with Wi-Fi setup, disk and
+  kernel selection, an installation summary, a live log, and a reboot action.
+- **English installer output** — the core script / downloader progress is always
+  printed in English, regardless of the wizard language.
 - **Guarded upgrades** (rolling installer) — pins the kernel, glibc, pacman, and other base packages
   in `pacman.conf`, so regular updates cannot break the installed system.
 - **Logging** — the full installation transcript is written to
@@ -71,8 +78,14 @@ system is different from the rolling one:
 - **Plasma Login instead of SDDM.** `plasma-login-manager` is enabled via
   `systemctl enable plasmalogin`; SDDM is no longer installed.
 - **Desktop ready on first boot.** The installer writes `user-dirs.dirs`, pre-places
-  nine desktop shortcuts, and rewrites the taskbar pins and start-menu favorites
-  so that only applications that really exist on the target are referenced.
+  desktop shortcuts, and rewrites the start-menu favorites so that only
+  applications that really exist on the target are referenced. The panel contains
+  only **NVazenMenu** and **Azen Search**; no task manager is shipped, which also
+  avoids empty taskbar icons.
+- **Kernel and partition choices.** The wizard lets you install `linux` or
+  `linux-lts`, and either erase a whole disk or pick existing EFI/root/swap
+  partitions. The latter preserves the EFI partition and all partitions you do
+  not select.
 - **No host leftovers.** The build step strips monitor layouts, desktop icon
   positions, screen mappings and menu history that belong to the developer's
   machine, so the LTSC layout is identical everywhere.
@@ -105,9 +118,35 @@ system is different from the rolling one:
 - **Diagnostics.** `nvazen-doctor-ltsc` is deployed as `/usr/local/bin/nvazen-doctor`.
   It only writes the report file and is safe to run on an installed system.
 
+## 2026-12-21 changes
+
+- **Kernel choice.** `NV_KERNEL=linux|linux-lts` selects the kernel package
+  installed by `pacstrap`. The wizard exposes the choice on the configuration
+  page; `linux-lts` remains the default.
+- **Existing-partition installation.** `NV_PART_MODE=manual` with
+  `NV_ROOT_PART`, `NV_EFI_PART` and an optional `NV_SWAP_PART` installs onto
+  existing partitions. Only the root and swap partitions are formatted; the
+  EFI partition is mounted as-is so other boot entries survive. The wizard lists
+  existing FAT32 ESP candidates and Linux partitions and validates that the
+  chosen partitions are distinct and that the root partition is at least 8 GiB.
+- **Simpler panel.** The LTSC layout now contains only NVazenMenu and Azen
+  Search; the task manager, system tray, clock, weather, notification center,
+  panel colorizer and spacers are removed from the panel configuration (and from
+  the look-and-feel layout used when resetting a theme). This removes the
+  empty-icon taskbar problem at its source.
+- **Default wallpaper.** LTSC uses `new-wave.png` (copied from
+  `~/Desktop/wpp/`) for the desktop and lock screen; all wallpapers in that
+  folder are bundled.
+- **Complete Chinese UI.** All wizard pages, new kernel/partition controls,
+  tooltips, window titles, standard dialog buttons and the installed system
+  locale default are localised. The Live autostart entry also has a Chinese name.
+- **English downloader/installer output.** The core engine's progress, warning,
+  error and prompt messages are now English-only; the wizard translates its own
+  labels. This keeps the live log consistent with pacman/pacstrap output.
+
 `nvazen-gui-ltsc` is the matching wizard: same three-step flow (language →
-network → disk), but the network page keeps retrying every six seconds and the
-wizard cannot continue until the machine is online.
+network → location), but the network page keeps retrying every six seconds and
+the wizard cannot continue until the machine is online.
 
 ## How it works
 
@@ -115,11 +154,13 @@ wizard cannot continue until the machine is online.
 chosen options as `NV_*` environment variables and runs `nvazen-install`.
 The core engine then:
 
-1. Checks for UEFI boot, a valid target disk, and the built-in payload.
+1. Checks for UEFI boot, a valid target disk/partition set, and the built-in payload.
 2. Optionally connects to Wi-Fi through NetworkManager (skipped for offline ISOs).
-3. Partitions and formats the target disk, then mounts the new system on `/mnt`.
-4. Installs the base system with `pacstrap` — from the bundled offline repository
-   when available, otherwise from the fastest reachable Arch mirror.
+3. In automatic mode partitions and formats the target disk; in manual mode
+   formats only the chosen root/swap partitions, then mounts the new system on `/mnt`.
+4. Installs the base system with `pacstrap` (using `linux` or `linux-lts`) — from
+   the bundled offline repository when available, otherwise from the fastest
+   reachable Arch mirror.
 5. Deploys the bundled Azen applications to `/opt/nvazen`.
 6. Applies the full Plasma layout and a random wallpaper.
 7. Configures the system inside `arch-chroot` (locale, users, sudo, services,
@@ -177,7 +218,12 @@ it prompts for the password interactively.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `NV_TARGET_DISK` | *(required)* | Block device to erase and install to, e.g. `/dev/sda` or `/dev/nvme0n1`. |
+| `NV_TARGET_DISK` | *(required in auto mode)* | Block device to erase and install to, e.g. `/dev/sda` or `/dev/nvme0n1`. |
+| `NV_KERNEL` | `linux-lts` | `linux` or `linux-lts` (LTSC). |
+| `NV_PART_MODE` | `auto` | `auto` (erase disk) or `manual` (use existing partitions). |
+| `NV_ROOT_PART` | *(manual mode)* | Existing partition to format and use as `/`. |
+| `NV_EFI_PART` | *(manual mode)* | Existing FAT32 EFI system partition to keep and mount at `/boot/efi`. |
+| `NV_SWAP_PART` | *(optional)* | Existing partition to format as swap; empty disables swap. |
 | `NV_HOSTNAME` | `nvazen` | Hostname of the new system. |
 | `NV_USERNAME` | `nvazen` | Primary user account. |
 | `NV_USER_PASS` | *(prompted)* | Password for the user. |
@@ -212,9 +258,11 @@ described above.
 
 ## Safety
 
-⚠️ The installer erases the **entire selected disk**. Double-check the device
-name in the GUI or in `NV_TARGET_DISK` — there is no undo. NVazen currently
-supports UEFI boot only.
+⚠️ In automatic mode the installer erases the **entire selected disk**. In
+manual mode it formats the selected root partition and the optional swap
+partition; the EFI partition and all other partitions are preserved. Double-check
+the device names in the GUI or environment variables — there is no undo. NVazen
+currently supports UEFI boot only.
 
 ## Related repositories
 
