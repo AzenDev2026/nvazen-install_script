@@ -1,0 +1,12 @@
+NAME="nvkzen 1"
+PRETTY_NAME="nvkzen 1"
+ID=nvkzen
+ID_LIKE=arch
+BUILD_ID=rolling
+LOGO=icon2
+HOME_URL="https://azen.dev"
+DOCUMENTATION_URL="https://github.com/AzenDev2026"
+SUPPORT_URL="https://github.com/AzenDev2026"
+BUG_REPORT_URL="https://github.com/AzenDev2026"
+#icon path at /usr/share/pixmaps,use terminal to put icons in it and edit this file with the logo name
+#this os-release file is for NVazen installer iso image

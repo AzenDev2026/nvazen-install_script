@@ -12,7 +12,8 @@ umask 022
 #    * 安装 KDE 桌面但去掉 Baloo 文件索引和 Akonadi/PIM
 #    * 仅支持联网安装
 #    * 保留自动整盘分区和已有分区两种安装方式
-#    * 组件仍安装到 /opt/nvazen，桌面配置沿用 NVazen 的 Plasma payload
+#    * 系统身份使用替换资源 payload/etc/os-release（构建时来自 nvkzen 的
+#      os-release 资源），组件仍安装到 /opt/nvazen
 # ============================================================
 
 # 支持通过 export 变量运行，或者脚本内交互输入
@@ -1357,8 +1358,14 @@ else
   warn "  ✗ Icon themes incomplete: /usr/share/icons/Fluent is missing (Fluent-dark symlinks will break)"
 fi
 
-# os-release 品牌标识
-cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
+# os-release 系统身份（替换资源：payload/etc/os-release）
+if [[ -s "$PAYLOAD/etc/os-release" ]]; then
+  cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
+  _osrel_pretty="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$PAYLOAD/etc/os-release" | head -n 1)"
+  log "  ✓ os-release identity: ${_osrel_pretty:-unknown}"
+else
+  warn "os-release resource is missing: $PAYLOAD/etc/os-release"
+fi
 log "  ✓ Plasma layout, themes and wallpapers applied"
 
 # ============================================================

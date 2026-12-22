@@ -118,7 +118,10 @@ payload as LTSC, installed by `nvkzen-install`:
   (`Indexing-Enabled=false`, KRunner's `baloosearch` runner off) and Akonadi/PIM
   packages are excluded/removed. Dolphin still depends on the Baloo library, so
   the package itself remains, but no indexing service is started. The rest of
-  the KDE payload and the NVazen branding of the installed system are unchanged.
+  the KDE payload and NVazen component names are unchanged, but the installed
+  system's `/etc/os-release` uses the nvkzen resource (by default
+  `NAME`/`PRETTY_NAME` = `nvkzen 1`, `ID=nvkzen`), so the installed system also
+  identifies itself as nvkzen.
 - **Existing-partition support is kept.** `auto` erases a whole internal disk;
   `manual` lets the user choose existing EFI/root/swap partitions. Live, USB and
   Ventoy disks are excluded/refused as in the LTSC installer.
