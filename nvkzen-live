@@ -17,13 +17,16 @@ while true; do
 
   if (( status == 0 )); then
     printf '%s\n' "nvkzen installation finished. / nvkzen 安装完成。"
-    printf '%s\n' "Press Enter to reboot, or type 'install' to run the installer again, or 'poweroff' (输入中文：重启/重新安装/关机)。"
   else
     printf '%s\n' "nvkzen installer exited with status $status. / nvkzen 安装器退出，状态码 $status。"
-    printf '%s\n' "Press Enter to run the installer again, or type 'reboot' or 'poweroff' (输入中文：重新安装/重启/关机)。"
   fi
 
   while true; do
+    if (( status == 0 )); then
+      printf '%s\n' "Press Enter to reboot, 'install' to run again, 'poweroff' or 'shell' (输入中文：重启/重新安装/关机/终端)。"
+    else
+      printf '%s\n' "Press Enter to run the installer again, 'reboot', 'poweroff' or 'shell' (输入中文：重新安装/重启/关机/终端)。"
+    fi
     IFS= read -r action || exit 0
     action="${action,,}"
     case "$action" in
@@ -45,8 +48,11 @@ while true; do
         systemctl poweroff
         exit 0
         ;;
+      shell|sh|bash|终端)
+        /bin/bash -l
+        ;;
       *)
-        printf '%s\n' "Unknown choice. Press Enter, 'install', 'reboot' or 'poweroff'. / 无效输入：按 Enter、install、reboot 或 poweroff。"
+        printf '%s\n' "Unknown choice. / 无效输入。"
         ;;
     esac
   done

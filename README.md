@@ -19,7 +19,7 @@ This repository contains the components that run inside the NVazen live ISO:
 | `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically, kernel and partition-mode selection, complete Chinese UI). |
 | `nvazen-doctor-ltsc` | LTSC | Read-only diagnostic helper, installed as `/usr/local/bin/nvazen-doctor`. Writes one report covering home ownership, icon themes, file indexing, browsers, failed units and key package versions. |
 | `nvkzen-install` | nvkzen | Plain-terminal forward prompts, Linux-only/Btrfs-only installation engine. English/Chinese prompts; installs the same KDE desktop payload without Baloo indexing or Akonadi. |
-| `nvkzen-live` | nvkzen | Live-console launcher: runs `nvkzen-install` on tty1 and offers retry/reboot when it exits. |
+| `nvkzen-live` | nvkzen | Live-console launcher: runs `nvkzen-install` on tty1 and offers retry/reboot/shell when it exits. |
 | `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
 
 ## Two editions
