@@ -1585,6 +1585,16 @@ arch-chroot /mnt /bin/bash -c '
   else
     echo "WARN baloofilerc does not disable indexing"
   fi
+  if grep -q "^baloosearchEnabled=false" "/home/$U/.config/krunnerrc" 2>/dev/null; then
+    echo "OK   KRunner baloosearch runner is disabled"
+  else
+    echo "WARN krunnerrc does not disable baloosearch"
+  fi
+  if [ -L "/home/$U/.config/systemd/user/graphical-session.target.wants/kde-baloo.service" ]; then
+    echo "WARN kde-baloo.service is still enabled in the user session"
+  else
+    echo "OK   kde-baloo.service is not session-enabled"
+  fi
   if pacman -Qq 2>/dev/null | grep -qE "^akonadi($|-)"; then
     echo "WARN Akonadi packages are still installed"
   else
