@@ -1,0 +1,1612 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+
+# ============================================================
+#  nvkzen 安装器 - 终端交互 + 核心逻辑
+#
+#  nvkzen (2026-12-22)：
+#    * 终端交互界面（英文/中文），live ISO 无桌面
+#    * 只安装 linux 内核（不提供 linux-lts 选项）
+#    * 只支持 btrfs（自动创建 @ / @home 子卷）
+#    * 安装 KDE 桌面但去掉 Baloo 文件索引和 Akonadi/PIM
+#    * 仅支持联网安装
+#    * 保留自动整盘分区和已有分区两种安装方式
+#    * 组件仍安装到 /opt/nvazen，桌面配置沿用 NVazen 的 Plasma payload
+# ============================================================
+
+# 支持通过 export 变量运行，或者脚本内交互输入
+TARGET_DISK="${NV_TARGET_DISK:-}"
+HOSTNAME="${NV_HOSTNAME:-nvazen}"
+USERNAME="${NV_USERNAME:-nvazen}"
+USER_PASS="${NV_USER_PASS:-}"
+ROOT_PASS="${NV_ROOT_PASS:-$USER_PASS}"
+FS_TYPE="btrfs"
+TIMEZONE="${NV_TIMEZONE:-Australia/Sydney}"
+LOCALE="${NV_LOCALE:-en_US.UTF-8}"
+KEYMAP="${NV_KEYMAP:-us}"
+KERNEL="linux"
+PART_MODE="${NV_PART_MODE:-auto}"
+EFI_PART="${NV_EFI_PART:-}"
+ROOT_PART="${NV_ROOT_PART:-}"
+SWAP_PART="${NV_SWAP_PART:-}"
+UI_LANG="${NV_UI_LANG:-en}"
+NV_YES="${NV_YES:-0}"
+NV_NONINTERACTIVE="${NV_NONINTERACTIVE:-0}"
+
+PAYLOAD="/usr/local/share/nvazen/payload"
+INSTALL_BASE="/opt/nvazen"
+LOG_FILE="/tmp/nvkzen-install.log"
+
+log()  { echo -e "\e[1;34m[nvkzen]\e[0m $*" | tee -a "$LOG_FILE"; }
+warn() { echo -e "\e[1;33m[WARN]\e[0m $*" | tee -a "$LOG_FILE" >&2; }
+die()  { echo -e "\e[1;31m[ERROR]\e[0m $*" | tee -a "$LOG_FILE" >&2; exit 1; }
+
+exec > >(tee -a "$LOG_FILE") 2>&1
+
+# ---------------------------------------------------------------------------
+# Device helpers (live-medium detection, busy checks, partition verification)
+# ---------------------------------------------------------------------------
+resolve_boot_spec() {
+  local spec="${1:-}"
+  case "$spec" in
+    UUID=*) echo "/dev/disk/by-uuid/${spec#UUID=}" ;;
+    PARTUUID=*) echo "/dev/disk/by-partuuid/${spec#PARTUUID=}" ;;
+    LABEL=*) echo "/dev/disk/by-label/${spec#LABEL=}" ;;
+    PARTLABEL=*) echo "/dev/disk/by-partlabel/${spec#PARTLABEL=}" ;;
+    /dev/*) echo "$spec" ;;
+    *) return 1 ;;
+  esac
+}
+
+parent_disk_of() {
+  local dev="${1:-}" backing src parent
+  [[ -n "$dev" && -b "$dev" ]] || return 1
+  dev="$(readlink -f -- "$dev")"
+  if [[ "$dev" == /dev/loop* ]]; then
+    backing="$(losetup -n -O BACK-FILE "$dev" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$backing" ]]; then
+      src="$(findmnt -rn -o SOURCE -T "$backing" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$src" && -b "$src" ]]; then
+        dev="$(readlink -f -- "$src")"
+      fi
+    fi
+  fi
+  [[ "$dev" == /dev/loop* ]] && return 1
+  if [[ "$(lsblk -dno TYPE "$dev" 2>/dev/null | head -n 1 || true)" == "disk" ]]; then
+    echo "$dev"
+    return 0
+  fi
+  parent="$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n 1 || true)"
+  [[ -n "$parent" ]] && { echo "/dev/$parent"; return 0; }
+  return 1
+}
+
+live_medium_disks() {
+  local token spec dev disk mp src
+  local -A seen=()
+  for token in $(cat /proc/cmdline 2>/dev/null || true); do
+    case "$token" in
+      archisodevice=*|img_dev=*|bootdevice=*|vtoydev=*)
+        spec="${token#*=}"
+        dev="$(resolve_boot_spec "$spec" 2>/dev/null || true)"
+        [[ -n "$dev" && -b "$dev" ]] || continue
+        disk="$(parent_disk_of "$dev" 2>/dev/null || true)"
+        if [[ -n "$disk" && -z "${seen[$disk]:-}" ]]; then
+          seen[$disk]=1
+          printf '%s\n' "$disk"
+        fi
+        ;;
+    esac
+  done
+  for mp in /run/archiso/bootmnt /run/archiso/copytoram /run/archiso/img_dev /run/ventoy /run/live/medium; do
+    [[ -e "$mp" ]] || continue
+    src="$(findmnt -rn -o SOURCE "$mp" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$src" && -b "$src" ]] || continue
+    disk="$(parent_disk_of "$src" 2>/dev/null || true)"
+    if [[ -n "$disk" && -z "${seen[$disk]:-}" ]]; then
+      seen[$disk]=1
+      printf '%s\n' "$disk"
+    fi
+  done
+}
+
+target_partitions() {
+  lsblk -nrpo NAME "$1" 2>/dev/null | tail -n +2
+}
+
+target_mountpoints() {
+  lsblk -nrpo MOUNTPOINT "$1" 2>/dev/null |
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e '/^$/d' -e '/^\[SWAP\]$/d' | sort -u
+}
+
+unmount_target_disk() {
+  local disk="$1" mp part
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] || continue
+    umount -R -- "$mp" 2>/dev/null || umount -- "$mp" 2>/dev/null ||
+      umount -l -- "$mp" 2>/dev/null || true
+  done < <(target_mountpoints "$disk")
+  while IFS= read -r part; do
+    [[ -n "$part" ]] || continue
+    swapoff "$part" 2>/dev/null || true
+    while IFS= read -r mp; do
+      [[ -n "$mp" ]] || continue
+      umount -R -- "$mp" 2>/dev/null || umount -- "$mp" 2>/dev/null ||
+        umount -l -- "$mp" 2>/dev/null || true
+    done < <(findmnt -rn -o TARGET -S "$part" 2>/dev/null || true)
+  done < <(target_partitions "$disk")
+  udevadm settle --timeout=10 2>/dev/null || true
+}
+
+target_disk_in_use() {
+  local disk="$1" mp part rel
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] && return 0
+  done < <(target_mountpoints "$disk")
+  rel="${disk##*/}"
+  if [[ -n "$(ls -A "/sys/class/block/$rel/holders" 2>/dev/null || true)" ]]; then
+    return 0
+  fi
+  while IFS= read -r part; do
+    [[ -n "$part" ]] || continue
+    rel="${part##*/}"
+    if [[ -r /proc/swaps ]] && grep -q "^/dev/${rel}[[:space:]]" /proc/swaps; then
+      return 0
+    fi
+    if [[ -n "$(ls -A "/sys/class/block/$rel/holders" 2>/dev/null || true)" ]]; then
+      return 0
+    fi
+  done < <(target_partitions "$disk")
+  return 1
+}
+
+partition_table_matches() {
+  local disk="$1" part rel num info expected_start expected_last expected_guid
+  local actual_start actual_size actual_guid
+  shift
+  for part in "$@"; do
+    [[ -b "$part" ]] || return 1
+    rel="${part##*/}"
+    num="${rel##*[!0-9]}"
+    [[ -n "$num" ]] || return 1
+    info="$(sgdisk -i "$num" "$disk" 2>/dev/null || true)"
+    expected_start="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*First sector: \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    expected_last="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*Last sector: \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    expected_guid="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*Partition unique GUID: \([0-9A-Fa-f-]*\).*/\1/p' | head -n 1)"
+    [[ -n "$expected_start" && -n "$expected_last" && -n "$expected_guid" ]] || return 1
+    actual_start="$(cat "/sys/class/block/$rel/start" 2>/dev/null || true)"
+    actual_size="$(cat "/sys/class/block/$rel/size" 2>/dev/null || true)"
+    actual_guid="$(lsblk -no PARTUUID "$part" 2>/dev/null | head -n 1 | tr 'A-F' 'a-f')"
+    expected_guid="$(printf '%s' "$expected_guid" | tr 'A-F' 'a-f')"
+    [[ -n "$actual_start" && -n "$actual_size" && -n "$actual_guid" ]] || return 1
+    (( actual_start == expected_start )) || return 1
+    (( actual_size == expected_last - expected_start + 1 )) || return 1
+    [[ "$actual_guid" == "$expected_guid" ]] || return 1
+  done
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Interactive terminal UI
+# ---------------------------------------------------------------------------
+UI_PROMPT="nvkzen-install#"
+UI_TTY="/dev/tty"
+
+ui_t() {
+  if [[ "$UI_LANG" == "zh" ]]; then printf '%s' "$1"; else printf '%s' "$2"; fi
+}
+
+ui_prompt_line() {
+  printf '%s\n' "$UI_PROMPT" > "$UI_TTY"
+}
+
+ui_print_line() {
+  printf '%s\n' "$*" > "$UI_TTY"
+}
+
+ui_question() {
+  printf '%s\n' "$*" > "$UI_TTY"
+}
+
+ui_default() {
+  printf 'none=default:%s\n' "$*" > "$UI_TTY"
+}
+
+ui_read() {
+  printf '%s ' "$UI_PROMPT" > "$UI_TTY"
+  IFS= read -r REPLY < "$UI_TTY" || exit 1
+}
+
+ui_error() {
+  if [[ "$UI_LANG" == "zh" ]]; then
+    printf '错误: %s\n' "$1" > "$UI_TTY"
+  else
+    printf 'error: %s\n' "$2" > "$UI_TTY"
+  fi
+}
+
+valid_hostname() {
+  [[ "$1" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]]
+}
+
+valid_username() {
+  [[ "$1" =~ ^[a-z_][a-z0-9_-]{0,31}$ && "$1" != "root" ]]
+}
+
+disk_is_excluded() {
+  local disk="$1" live rm_flag transport
+  for live in "${LIVE_DISKS[@]:-}"; do
+    [[ -n "$live" ]] || continue
+    if [[ "$(readlink -f -- "$live")" == "$(readlink -f -- "$disk")" ]]; then
+      return 0
+    fi
+  done
+  rm_flag="$(lsblk -dno RM "$disk" 2>/dev/null | head -n 1 || true)"
+  transport="$(lsblk -dno TRAN "$disk" 2>/dev/null | head -n 1 || true)"
+  if [[ "$rm_flag" == "1" || "$transport" == "usb" ]]; then
+    return 0
+  fi
+  if lsblk -nrpo LABEL "$disk" 2>/dev/null | grep -qiE '^(ventoy|vtoyefi)$'; then
+    return 0
+  fi
+  return 1
+}
+
+eligible_disks() {
+  local line name size model
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    name="$(awk -F'"' '{print $2}' <<<"$line")"
+    size="$(awk -F'"' '{print $4}' <<<"$line")"
+    model="$(awk -F'"' '{print $6}' <<<"$line")"
+    [[ "$name" == /dev/* ]] || continue
+    disk_is_excluded "$name" && continue
+    printf '%s|%s|%s\n' "$name" "$size" "$model"
+  done < <(lsblk -dpPno NAME,SIZE,MODEL 2>/dev/null)
+}
+
+eligible_partitions() {
+  local line name size fstype parttype pkname
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    name="$(awk -F'"' '{print $2}' <<<"$line")"
+    size="$(awk -F'"' '{print $4}' <<<"$line")"
+    fstype="$(awk -F'"' '{print $6}' <<<"$line")"
+    parttype="$(awk -F'"' '{print $8}' <<<"$line")"
+    pkname="$(awk -F'"' '{print $10}' <<<"$line")"
+    [[ -n "$pkname" && "$name" == /dev/* ]] || continue
+    [[ "$pkname" == /dev/* ]] || pkname="/dev/$pkname"
+    disk_is_excluded "$pkname" && continue
+    printf '%s|%s|%s|%s|%s\n' "$name" "$size" "$fstype" "$parttype" "$pkname"
+  done < <(lsblk -pPno NAME,SIZE,FSTYPE,PARTTYPE,PKNAME 2>/dev/null)
+}
+
+choose_target_disk() {
+  local entries=() line name size model answer default=""
+  mapfile -t entries < <(eligible_disks)
+  if (( ${#entries[@]} == 0 )); then
+    ui_error "没有可安装的内置磁盘（已排除 live/USB/Ventoy 盘）" \
+             "No eligible internal disk found (live/USB/Ventoy disks are excluded)."
+    return 1
+  fi
+  if (( ${#entries[@]} == 1 )); then
+    default="$(awk -F'|' '{print $1}' <<<"${entries[0]}")"
+  fi
+  while true; do
+    ui_question "$(ui_t "选择安装磁盘-" "choose target disk-")"
+    for line in "${entries[@]}"; do
+      IFS='|' read -r name size model <<<"$line"
+      ui_print_line "  $name  $size  $model"
+    done
+    [[ -n "$default" ]] && ui_print_line "none=default:$default"
+    ui_read
+    answer="$REPLY"
+    [[ -z "$answer" ]] && answer="$default"
+    [[ -n "$answer" ]] || { ui_error "请输入磁盘路径" "Enter a disk path."; continue; }
+    if [[ "$answer" =~ ^[0-9]+$ ]] &&
+       (( answer >= 1 && answer <= ${#entries[@]} )); then
+      IFS='|' read -r name size model <<<"${entries[$((answer - 1))]}"
+      TARGET_DISK="$name"
+      return 0
+    fi
+    for line in "${entries[@]}"; do
+      IFS='|' read -r name size model <<<"$line"
+      if [[ "$answer" == "$name" ]]; then
+        TARGET_DISK="$name"
+        return 0
+      fi
+    done
+    ui_error "磁盘无效" "Invalid disk."
+  done
+}
+
+choose_partition_path() {
+  local filter="$1" allow_empty="$2" question_zh="$3" question_en="$4"
+  local entries=() line name size fstype parttype pkname filtered=() answer default=""
+  mapfile -t entries < <(eligible_partitions)
+  for line in "${entries[@]}"; do
+    IFS='|' read -r name size fstype parttype pkname <<<"$line"
+    case "$filter" in
+      efi)
+        [[ "$fstype" == "vfat" ]] || continue
+        ;;
+      nonvfat)
+        [[ "$fstype" != "vfat" ]] || continue
+        ;;
+    esac
+    filtered+=("$line")
+  done
+  if (( ${#filtered[@]} == 0 )); then
+    if [[ "$allow_empty" == "1" ]]; then
+      CHOSEN_PART=""
+      return 0
+    fi
+    ui_error "没有可用的分区" "No matching partition found."
+    return 1
+  fi
+  if [[ "$allow_empty" != "1" && ${#filtered[@]} == 1 ]]; then
+    default="$(awk -F'|' '{print $1}' <<<"${filtered[0]}")"
+  fi
+  while true; do
+    ui_question "$(ui_t "$question_zh" "$question_en")"
+    for line in "${filtered[@]}"; do
+      IFS='|' read -r name size fstype parttype pkname <<<"$line"
+      ui_print_line "  $name  $size  ${fstype:-unknown}"
+    done
+    if [[ "$allow_empty" == "1" ]]; then
+      ui_print_line "none=default:none"
+    elif [[ -n "$default" ]]; then
+      ui_print_line "none=default:$default"
+    fi
+    ui_read
+    answer="$REPLY"
+    [[ -z "$answer" ]] && answer="$default"
+    if [[ -z "$answer" ]]; then
+      if [[ "$allow_empty" == "1" ]]; then
+        CHOSEN_PART=""
+        return 0
+      fi
+      ui_error "请输入分区路径" "Enter a partition path."
+      continue
+    fi
+    if [[ "$answer" =~ ^[0-9]+$ ]] &&
+       (( answer >= 1 && answer <= ${#filtered[@]} )); then
+      IFS='|' read -r name size fstype parttype pkname <<<"${filtered[$((answer - 1))]}"
+      CHOSEN_PART="$name"
+      return 0
+    fi
+    for line in "${filtered[@]}"; do
+      IFS='|' read -r name size fstype parttype pkname <<<"$line"
+      if [[ "$answer" == "$name" ]]; then
+        CHOSEN_PART="$name"
+        return 0
+      fi
+    done
+    ui_error "分区无效" "Invalid partition."
+  done
+}
+
+nvkzen_prompt_config() {
+  local answer
+
+  ui_prompt_line
+  # Language (shown before a UI language is selected)
+  while true; do
+    printf '%s\n' "choose your language- / 选择语言-" > "$UI_TTY"
+    printf '%s\n' "chinese / 中文" > "$UI_TTY"
+    printf '%s\n' "english" > "$UI_TTY"
+    ui_read
+    answer="${REPLY,,}"
+    case "$answer" in
+      chinese|zh|cn|中文|1)
+        UI_LANG="zh"
+        LOCALE="zh_CN.UTF-8"
+        break
+        ;;
+      english|en|2|"")
+        UI_LANG="en"
+        LOCALE="en_US.UTF-8"
+        break
+        ;;
+      *)
+        ui_error "请输入 chinese 或 english" "Enter chinese or english."
+        ;;
+    esac
+  done
+
+  # Hostname
+  while true; do
+    ui_question "$(ui_t "输入主机名-" "type a host name-")"
+    ui_default "$HOSTNAME"
+    ui_read
+    answer="${REPLY:-$HOSTNAME}"
+    if valid_hostname "$answer"; then
+      HOSTNAME="$answer"
+      break
+    fi
+    ui_error "主机名无效（只能用字母、数字和连字符）" \
+             "Invalid hostname (letters, digits and hyphens only)."
+  done
+
+  # Username
+  while true; do
+    ui_question "$(ui_t "用户名-" "username-")"
+    ui_default "$USERNAME"
+    ui_read
+    answer="${REPLY:-$USERNAME}"
+    if valid_username "$answer"; then
+      USERNAME="$answer"
+      break
+    fi
+    ui_error "用户名无效（小写字母/数字/下划线，不能是 root）" \
+             "Invalid username (lowercase letters, digits, underscores; not root)."
+  done
+
+  # User password (kept visible, matching the nvkzen terminal design)
+  while true; do
+    ui_question "$(ui_t "密码-" "password-")"
+    ui_read
+    if [[ -n "$REPLY" ]]; then
+      USER_PASS="$REPLY"
+      break
+    fi
+    ui_error "密码不能为空" "Password cannot be empty."
+  done
+
+  # Root password (empty means same as the user password)
+  ui_question "$(ui_t "root 密码-" "root password-")"
+  ui_read
+  if [[ -n "$REPLY" ]]; then
+    ROOT_PASS="$REPLY"
+  else
+    ROOT_PASS="$USER_PASS"
+  fi
+
+  # Installation mode and target disk / partitions
+  while true; do
+    ui_question "$(ui_t "选择安装模式-" "choose install mode-")"
+    ui_print_line "auto"
+    ui_print_line "manual"
+    ui_print_line "none=default:auto"
+    ui_read
+    case "${REPLY,,}" in
+      ""|auto|a|1)
+        PART_MODE="auto"
+        choose_target_disk || exit 1
+        break
+        ;;
+      manual|m|2)
+        PART_MODE="manual"
+        choose_partition_path efi 0 "选择 EFI 分区-" "choose EFI partition-" || exit 1
+        EFI_PART="$CHOSEN_PART"
+        choose_partition_path nonvfat 0 "选择根分区-" "choose root partition-" || exit 1
+        ROOT_PART="$CHOSEN_PART"
+        choose_partition_path nonvfat 1 \
+          "选择交换分区-（留空=不使用）" "choose swap partition- (empty=none)" || exit 1
+        SWAP_PART="$CHOSEN_PART"
+        if [[ "$EFI_PART" == "$ROOT_PART" ||
+              ( -n "$SWAP_PART" && ( "$SWAP_PART" == "$EFI_PART" || "$SWAP_PART" == "$ROOT_PART" ) ) ]]; then
+          ui_error "EFI、根分区和交换分区不能相同" \
+                   "EFI, root and swap partitions must be different."
+          continue
+        fi
+        _root_bytes="$(lsblk -bno SIZE "$ROOT_PART" 2>/dev/null | head -n 1 || echo 0)"
+        if (( ${_root_bytes:-0} < 8 * 1024 * 1024 * 1024 )); then
+          ui_error "根分区至少需要 8 GiB" "The root partition must be at least 8 GiB."
+          continue
+        fi
+        break
+        ;;
+      *)
+        ui_error "请输入 auto 或 manual" "Enter auto or manual."
+        ;;
+    esac
+  done
+
+  # Time zone
+  while true; do
+    ui_question "$(ui_t "时区（例如 Australia/Sydney）-" "timezone-")"
+    ui_default "$TIMEZONE"
+    ui_read
+    answer="${REPLY:-$TIMEZONE}"
+    if [[ "$answer" == "UTC" || -f "/usr/share/zoneinfo/$answer" ]]; then
+      TIMEZONE="$answer"
+      break
+    fi
+    ui_error "时区无效（例如 Asia/Shanghai）" "Invalid timezone (e.g. Asia/Shanghai)."
+  done
+
+  # Console keymap
+  while true; do
+    ui_question "$(ui_t "键盘布局-" "keyboard layout-")"
+    ui_default "$KEYMAP"
+    ui_read
+    answer="${REPLY:-$KEYMAP}"
+    if find /usr/share/kbd/keymaps -type f -name "$answer.map.gz" 2>/dev/null | grep -q .; then
+      KEYMAP="$answer"
+      break
+    fi
+    ui_error "键盘布局不存在（例如 us）" "Keymap not found (e.g. us)."
+  done
+
+  # Summary
+  ui_print_line "$(ui_t "正在检查信息!" "info checking!")"
+  ui_print_line "user:$USERNAME"
+  ui_print_line "host:$HOSTNAME"
+  ui_print_line "pswd:$USER_PASS"
+  if [[ "$ROOT_PASS" != "$USER_PASS" ]]; then
+    ui_print_line "root pswd:$ROOT_PASS"
+  fi
+  if [[ "$UI_LANG" == "zh" ]]; then
+    ui_print_line "lang:chinese"
+  else
+    ui_print_line "lang:english"
+  fi
+  if [[ "$PART_MODE" == "auto" ]]; then
+    ui_print_line "disk:$TARGET_DISK (auto)"
+  else
+    ui_print_line "efi:$EFI_PART"
+    ui_print_line "root:$ROOT_PART"
+    ui_print_line "swap:${SWAP_PART:-none}"
+  fi
+  ui_print_line "timezone:$TIMEZONE"
+  ui_print_line "keymap:$KEYMAP"
+  ui_print_line "fs:btrfs"
+  ui_print_line "kernel:linux"
+
+  ui_question "$(ui_t "开始安装吗?" "start to install?")"
+  ui_read
+  case "${REPLY,,}" in
+    yes|y|是)
+      ;;
+    *)
+      ui_print_line "$(ui_t "已取消。" "Cancelled.")"
+      exit 1
+      ;;
+  esac
+  NV_YES=1
+  ui_print_line "$(ui_t "开始安装..." "start installing...")"
+}
+
+mapfile -t LIVE_DISKS < <(live_medium_disks)
+if [[ "$NV_NONINTERACTIVE" != "1" && -t 0 ]]; then
+  nvkzen_prompt_config
+fi
+
+# --- Pre-flight checks ---
+[[ $EUID -eq 0 ]] || die "Please run as root."
+[[ -d "$PAYLOAD" ]] || die "Built-in payload is missing: $PAYLOAD"
+case "$PART_MODE" in
+  auto|manual) ;;
+  *) die "Unsupported partition mode: $PART_MODE (use auto or manual)." ;;
+esac
+
+if [[ "$PART_MODE" == "auto" ]]; then
+  [[ -n "$TARGET_DISK" ]] || die "No target disk specified (NV_TARGET_DISK)."
+  [[ -b "$TARGET_DISK" ]] || die "Target disk does not exist: $TARGET_DISK"
+else
+  # Existing-partition install: only the chosen root (and optional swap) are
+  # formatted. The EFI partition is preserved so other operating systems and
+  # their boot entries stay intact.
+  [[ -n "$ROOT_PART" ]] || die "No root partition specified (NV_ROOT_PART)."
+  [[ -n "$EFI_PART" ]] || die "No EFI partition specified (NV_EFI_PART)."
+  [[ -b "$ROOT_PART" ]] || die "Root partition does not exist: $ROOT_PART"
+  [[ -b "$EFI_PART" ]] || die "EFI partition does not exist: $EFI_PART"
+  if [[ -n "$SWAP_PART" && ! -b "$SWAP_PART" ]]; then
+    die "Swap partition does not exist: $SWAP_PART"
+  fi
+  _root_dev=$(readlink -f "$ROOT_PART")
+  _efi_dev=$(readlink -f "$EFI_PART")
+  [[ "$_root_dev" != "$_efi_dev" ]] || die "Root and EFI partitions must be different."
+  if [[ -n "$SWAP_PART" ]]; then
+    _swap_dev=$(readlink -f "$SWAP_PART")
+    [[ "$_swap_dev" != "$_root_dev" && "$_swap_dev" != "$_efi_dev" ]] || \
+      die "Swap partition must be different from the root and EFI partitions."
+  fi
+  _efi_fs=$(blkid -o value -s TYPE "$EFI_PART" 2>/dev/null || true)
+  [[ "$_efi_fs" == "vfat" ]] || \
+    die "The EFI partition must be FAT32 (vfat); found: ${_efi_fs:-nothing}."
+  _root_bytes=$(blockdev --getsize64 "$ROOT_PART" 2>/dev/null || echo 0)
+  (( _root_bytes >= 8 * 1024 * 1024 * 1024 )) || \
+    die "Root partition is too small: at least 8 GiB is required."
+fi
+
+# Never allow the live installation medium to be destroyed.
+if [[ "$PART_MODE" == "auto" ]]; then
+  _target_real="$(readlink -f -- "$TARGET_DISK")"
+  for _live_disk in "${LIVE_DISKS[@]}"; do
+    if [[ "$(readlink -f -- "$_live_disk")" == "$_target_real" ]]; then
+      die "Refusing to install to $TARGET_DISK: it is the live installation medium. Select the internal disk instead."
+    fi
+  done
+  if lsblk -nrpo LABEL "$TARGET_DISK" 2>/dev/null | grep -qiE '^(ventoy|vtoyefi)$'; then
+    die "Refusing to install to $TARGET_DISK: it is a Ventoy USB disk. Select the internal disk instead."
+  fi
+  _target_rm="$(lsblk -dno RM "$TARGET_DISK" 2>/dev/null | head -n 1 || true)"
+  _target_tran="$(lsblk -dno TRAN "$TARGET_DISK" 2>/dev/null | head -n 1 || true)"
+  if [[ "$_target_rm" == "1" || "$_target_tran" == "usb" ]] &&
+     [[ "${NV_ALLOW_USB_TARGET:-0}" != "1" ]]; then
+    die "Refusing to install to removable/USB disk $TARGET_DISK (transport: ${_target_tran:-unknown}). Select the internal disk. To install to this disk intentionally, run the installer manually with NV_ALLOW_USB_TARGET=1."
+  fi
+else
+  for _part in "$ROOT_PART" "$EFI_PART" "${SWAP_PART:-}"; do
+    [[ -n "$_part" ]] || continue
+    _part_disk="$(parent_disk_of "$_part" 2>/dev/null || true)"
+    [[ -n "$_part_disk" ]] || continue
+    for _live_disk in "${LIVE_DISKS[@]}"; do
+      if [[ "$(readlink -f -- "$_live_disk")" == "$(readlink -f -- "$_part_disk")" ]]; then
+        die "Refusing to use $_part: it belongs to the live installation medium disk ($_live_disk)."
+      fi
+    done
+  done
+fi
+
+# Prompt for passwords when they were not provided via the environment.
+if [[ -z "$USER_PASS" ]]; then
+  read -rsp "Enter password for user $USERNAME: " USER_PASS; echo
+  read -rsp "Confirm password: " USER_PASS2; echo
+  [[ "$USER_PASS" == "$USER_PASS2" ]] || die "Passwords do not match."
+fi
+[[ -n "$ROOT_PASS" ]] || ROOT_PASS="$USER_PASS"
+
+# UEFI is required.
+if [ ! -d /sys/firmware/efi ]; then
+  die "This system was not booted in UEFI mode. nvkzen only supports UEFI."
+fi
+
+if [[ "$PART_MODE" == "auto" ]]; then
+  log "Target disk: $TARGET_DISK (automatic partitioning, whole disk will be erased)"
+else
+  log "Partition mode: manual (existing partitions)"
+  log "  Root partition : $ROOT_PART (will be formatted)"
+  log "  EFI partition  : $EFI_PART (kept)"
+  log "  Swap partition : ${SWAP_PART:-none}"
+fi
+log "Filesystem: $FS_TYPE"
+log "Kernel: $KERNEL"
+log "Hostname: $HOSTNAME"
+
+if [[ "${NV_YES:-0}" != "1" ]]; then
+  if [[ "$PART_MODE" == "auto" ]]; then
+    read -rp "This will ERASE ALL DATA on $TARGET_DISK. Type YES to continue: " ans
+  else
+    read -rp "This will FORMAT the root partition $ROOT_PART and the selected swap partition (if any). Other partitions and the EFI partition are kept. Type YES to continue: " ans
+  fi
+  [[ "$ans" == "YES" ]] || die "Cancelled by user."
+fi
+
+# --- 自动配网模块 ---
+check_and_connect_network() {
+  log "Checking network connectivity (nvkzen is online-install only)..."
+  # 给 DHCP / NetworkManager 一点时间，最多约 16 秒
+  for _ in {1..8}; do
+    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+      log "Network is online, continuing."
+      return 0
+    fi
+    sleep 2
+  done
+
+  # GUI 模式（stdin 非终端）：不读交互输入，直接给出明确指引
+  if [[ ! -t 0 ]]; then
+    die "No network connection detected. Go back to the installer's network page, connect Wi-Fi or Ethernet, and try again."
+  fi
+
+  warn "No network connection detected; starting NetworkManager..."
+  systemctl start NetworkManager
+  sleep 2
+
+  # 管道 + pipefail 时会因为 grep 没匹配而让整个赋值失败，所以补 || true
+  WIFI_IFACE=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | grep ":wifi" | cut -d: -f1 | head -n 1 || true)
+
+  if [[ -z "$WIFI_IFACE" ]]; then
+    warn "No Wi-Fi adapter found. Check the Ethernet connection or configure the network manually."
+    return 1
+  fi
+
+  log "Scanning for Wi-Fi networks ($WIFI_IFACE)..."
+  nmcli device wifi rescan ifname "$WIFI_IFACE" 2>/dev/null || true
+  sleep 2
+  nmcli -f SSID,SIGNAL,SECURITY device wifi list ifname "$WIFI_IFACE"
+
+  echo ""
+  read -rp "Enter the Wi-Fi SSID to connect to: " WIFI_SSID
+  [[ -n "$WIFI_SSID" ]] || die "No Wi-Fi SSID entered, exiting."
+
+  read -rsp "Enter the Wi-Fi password (press Enter if open): " WIFI_PASS; echo
+
+  log "Connecting to Wi-Fi: $WIFI_SSID ..."
+  if [[ -z "$WIFI_PASS" ]]; then
+    nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IFACE" || die "Wi-Fi connection failed."
+  else
+    nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASS" ifname "$WIFI_IFACE" || die "Wi-Fi connection failed."
+  fi
+
+  for _ in {1..6}; do
+    ping -c 1 -W 3 archlinux.org &>/dev/null && { log "Wi-Fi is online, continuing."; return 0; }
+    sleep 2
+  done
+  die "Cannot reach the internet. Check the network settings."
+}
+
+# --- nvkzen 仅联网安装 ---
+check_and_connect_network
+
+# --- Partitioning & formatting ---
+# The live desktop's automounter can remount a partition right after the
+# installer unmounts it.  Stop it so the target really stays free.
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl stop udisks2.service 2>/dev/null || true
+  systemctl mask --runtime udisks2.service 2>/dev/null || true
+fi
+log "Preparing partitions and filesystems..."
+# If the installer was retried in the same Live session, detach whatever was
+# left mounted under /mnt before touching the target partitions.
+umount -R /mnt 2>/dev/null || true
+if [[ "$PART_MODE" == "auto" ]]; then
+  log "Erasing and partitioning $TARGET_DISK..."
+  unmount_target_disk "$TARGET_DISK"
+  swapoff -a 2>/dev/null || true
+  if target_disk_in_use "$TARGET_DISK"; then
+    die "Target disk $TARGET_DISK is still in use after unmounting: $(target_mountpoints "$TARGET_DISK" | tr '\n' ' '). Close anything using it and retry."
+  fi
+  wipefs -a "$TARGET_DISK" 2>/dev/null || true
+  dd if=/dev/zero of="$TARGET_DISK" bs=1M count=10 conv=fsync status=none
+  sync
+  partprobe "$TARGET_DISK" 2>/dev/null || true
+  sleep 2
+  sgdisk --zap-all "$TARGET_DISK" 2>/dev/null || true
+  sleep 2
+
+  PART_PREFIX="$TARGET_DISK"
+  case "$TARGET_DISK" in *nvme*|*mmcblk*|*loop*) PART_PREFIX="${TARGET_DISK}p" ;; esac
+  EFI_PART="${PART_PREFIX}1"
+  ROOT_PART="${PART_PREFIX}3"
+  SWAP_PART="${PART_PREFIX}2"
+
+  sgdisk -n 1:0:+512M -t 1:ef00 -c 1:"EFI" "$TARGET_DISK"
+  sgdisk -n 2:0:+4G   -t 2:8200 -c 2:"SWAP" "$TARGET_DISK"
+  sgdisk -n 3:0:0     -t 3:8300 -c 3:"ROOT" "$TARGET_DISK"
+  sync
+  udevadm settle --timeout=10 2>/dev/null || true
+  partprobe "$TARGET_DISK" 2>/dev/null || true
+  if command -v blockdev >/dev/null 2>&1; then
+    blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
+  fi
+  udevadm settle --timeout=10 2>/dev/null || true
+
+  # Wait until the kernel/udev expose the exact partitions written to the GPT.
+  # Without this check a busy disk keeps the old /dev/sdX1 node alive and
+  # mkfs.fat fails with "Device or resource busy".
+  _pt_ok=0
+  for _attempt in {1..20}; do
+    if target_disk_in_use "$TARGET_DISK"; then
+      unmount_target_disk "$TARGET_DISK"
+    fi
+    if partition_table_matches "$TARGET_DISK" "$EFI_PART" "$SWAP_PART" "$ROOT_PART"; then
+      _pt_ok=1
+      break
+    fi
+    if (( _attempt % 4 == 0 )); then
+      partprobe "$TARGET_DISK" 2>/dev/null || true
+      if command -v blockdev >/dev/null 2>&1; then
+        blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
+      fi
+      udevadm settle --timeout=10 2>/dev/null || true
+    fi
+    sleep 0.5
+  done
+  if (( _pt_ok == 0 )); then
+    die "The kernel did not accept the new partition table for $TARGET_DISK (a partition is probably still in use). Run 'lsblk -o NAME,SIZE,MODEL,MOUNTPOINTS' to check the disk, then retry."
+  fi
+
+  _efi_ok=0
+  for _attempt in {1..10}; do
+    if mkfs.fat -F32 -n EFI "$EFI_PART"; then
+      _efi_ok=1
+      break
+    fi
+    unmount_target_disk "$TARGET_DISK"
+    sleep 1
+  done
+  if (( _efi_ok == 0 )); then
+    die "Could not format $EFI_PART (device busy). Make sure the target disk is the internal disk, not the live USB, and that no process is using it."
+  fi
+
+else
+  log "Using existing partitions; the EFI partition is kept as-is."
+  for _p in "$ROOT_PART" "$SWAP_PART" "$EFI_PART"; do
+    [[ -n "$_p" ]] || continue
+    if findmnt -rn -S "$_p" >/dev/null 2>&1; then
+      umount "$_p" || die "Could not unmount $_p (is it in use?)."
+    fi
+  done
+  if [[ -n "$SWAP_PART" ]]; then
+    swapoff "$SWAP_PART" 2>/dev/null || true
+    wipefs -a "$SWAP_PART" >/dev/null 2>&1 || true
+  fi
+  wipefs -a "$ROOT_PART" >/dev/null 2>&1 || true
+  sync
+fi
+
+# nvkzen is btrfs-only.
+mkfs.btrfs -f -L NVROOT "$ROOT_PART"
+if [[ -n "$SWAP_PART" ]]; then
+  mkswap -L NVSWAP "$SWAP_PART"
+fi
+
+# --- Mount ---
+log "Mounting filesystems..."
+mount "$ROOT_PART" /mnt
+btrfs subvolume create /mnt/@
+btrfs subvolume create /mnt/@home
+umount /mnt
+mount -o subvol=@,compress=zstd:3,noatime "$ROOT_PART" /mnt
+mkdir -p /mnt/home
+mount -o subvol=@home,compress=zstd:3,noatime "$ROOT_PART" /mnt/home
+mkdir -p /mnt/boot/efi
+mount "$EFI_PART" /mnt/boot/efi
+if [[ -n "$SWAP_PART" ]]; then
+  swapon "$SWAP_PART"
+fi
+
+# --- Mirrors & pacstrap (online install only) ---
+log "Installing base system ($KERNEL kernel + KDE Plasma desktop + core apps + Azen app dependencies)..."
+rm -f /mnt/var/lib/pacman/db.lck 2>/dev/null || true
+# nvkzen 基础桌面清单：
+#   base / linux / firmware / NetworkManager / boot：系统必需
+#   plasma-meta：完整 KDE Plasma（含 systemsettings / spectacle / kup / kscreen /
+#                powerdevil / print-manager / plasma-nm / plasma-pa 等托盘组件）
+#   plasma-login-manager：登录界面（plasma-meta 6.8 已依赖，这里显式列出）
+#   dolphin konsole kate ark gwenview okular kcalc kio-extras：KDE 基础应用
+#   firefox：基础浏览器（Azenium 仍是默认浏览器）
+#   noto-fonts / noto-fonts-cjk / noto-fonts-emoji：拉丁、中文、emoji 字体
+#   python-pyqt6(-webengine)：Azenium / ProcManager；python-pyte：DeepTerminal；
+#   python-psutil：ProcManager
+#   ktexteditor/kparts/kio：ArchiveManager 的 dolphinpart / konsolepart 后台引擎
+#   pipewire 全套：声音；bluez：蓝牙；alsa-utils：音量工具；cups：打印服务
+#   xdg-user-dirs/xdg-utils：桌面等标准用户目录；压缩/下载工具：日常基础
+#   注意：没有 base-devel / linux-lts-headers / python-pygame / 离线源。
+#   Dolphin 依赖 baloo 库，所以 baloo/baloo-widgets 会作为依赖被安装，但 nvkzen
+#   会禁用 Baloo 索引器；Akonadi/PIM 不在安装清单里。
+PKGS="base $KERNEL linux-firmware networkmanager sudo grub efibootmgr os-prober \
+plasma-meta plasma-login-manager \
+dolphin konsole kate ark gwenview okular kcalc kio-extras \
+firefox noto-fonts noto-fonts-cjk noto-fonts-emoji \
+python-pyqt6 python-pyqt6-webengine python-pyte python-psutil \
+ktexteditor kparts kio kdeconnect \
+krunner \
+pipewire pipewire-pulse wireplumber bluez bluez-utils alsa-utils cups \
+xdg-user-dirs xdg-utils unzip zip 7zip curl wget"
+PKGS="$PKGS btrfs-progs"
+
+log "Online install: selecting package mirrors..."
+for _ in {1..15}; do ping -c 1 -W 1 archlinux.org &>/dev/null && break; sleep 2; done
+
+# 候选镜像（2026-12-11 从澳洲网络实测，全部支持 HTTP Range 续传）
+#   为什么不再只挑“最快的那一个”：
+#     * archlinux.mirror.digitalpacific.com.au 的 core.db 停在 2026-10-02，早就不再同步；
+#       但它离得近、core.db 响应快，所以以前“测延迟挑最快”总是选中它 → 包是旧的还会 404。
+#     * mirrors.ustc.edu.cn 从澳洲网络访问返回 403，原来的兜底源其实等于不存在。
+#     * 单源 + 单兜底 = 两个一起抽风就整单失败（2026-12-11 的失败就是这种情况）。
+#   现在：探活 → 丢弃过旧镜像 → 全部按延迟排序写进 mirrorlist，pacman 会按顺序自动换源。
+MIRRORS=(
+  "https://mirror.aarnet.edu.au/pub/archlinux"
+  "https://gsl-syd.mm.fcix.net/archlinux"
+  "https://syd.mirror.rackspace.com/archlinux"
+  "https://geo.mirror.pkgbuild.com"
+  "https://mirrors.kernel.org/archlinux"
+  "https://mirrors.tuna.tsinghua.edu.cn/archlinux"
+)
+
+declare -A M_TS=() M_T=()
+MAX_TS=0
+# 用 GET 探测（有些镜像拦 HEAD），一次请求同时拿到状态码、耗时和 Last-Modified
+_dbtmp=$(mktemp -d /tmp/nv-mirror.XXXXXX)
+for m in "${MIRRORS[@]}"; do
+  : > "$_dbtmp/hdr"
+  probe=$(curl -sL --connect-timeout 5 --max-time 15 -D "$_dbtmp/hdr" -o "$_dbtmp/db" \
+            -w '%{http_code} %{time_total}' "$m/core/os/x86_64/core.db" 2>/dev/null || echo "000 99")
+  if [[ "${probe%% *}" != "200" ]]; then
+    warn "Mirror unavailable (HTTP ${probe%% *}), skipping: $m"
+    continue
+  fi
+  t=${probe##* }
+  lm=$(grep -i '^last-modified:' "$_dbtmp/hdr" | tail -1 | tr -d '\r' | sed 's/^[Ll]ast-[Mm]odified: *//')
+  ts=$(date -u -d "$lm" +%s 2>/dev/null || echo 0)
+  M_TS[$m]="$ts"; M_T[$m]="$t"
+  if (( ts > MAX_TS )); then MAX_TS=$ts; fi
+done
+rm -rf "$_dbtmp"
+[[ ${#M_T[@]} -gt 0 ]] || die "All mirrors are unreachable. Check the network (Wi-Fi / Ethernet / DNS) and try again."
+
+# 镜像数据比最新源落后 3 天以上 → 丢弃（避免装到几个月前的老包、以及旧库里的文件名 404）
+SERVERS=()
+for m in "${!M_T[@]}"; do
+  if (( MAX_TS > 0 && ${M_TS[$m]} > 0 && ${M_TS[$m]} < MAX_TS - 259200 )); then
+    warn "Mirror data is stale ($(date -u -d "@${M_TS[$m]}" '+%Y-%m-%d')), skipping: $m"
+  else
+    SERVERS+=("$m")
+  fi
+done
+[[ ${#SERVERS[@]} -gt 0 ]] || SERVERS=("${!M_T[@]}")
+
+# 按 core.db 响应时间从快到慢排序（全部保留，pacman 按顺序自动换源）
+_pre=("${SERVERS[@]}")
+mapfile -t SERVERS < <(for m in "${_pre[@]}"; do printf '%s\t%s\n' "${M_T[$m]}" "$m"; done | sort -n | cut -f2)
+: > /etc/pacman.d/mirrorlist
+_n=0
+for m in "${SERVERS[@]}"; do
+  _n=$((_n + 1))
+  echo "Server = $m/\$repo/os/\$arch" >> /etc/pacman.d/mirrorlist
+  log "  Mirror #$_n  $m"
+done
+log "  ${#SERVERS[@]} mirrors configured; pacman will fail over in order."
+
+# ParallelDownloads 10 → 5：QEMU 用户态 NAT / 家用宽带下 10 路并发容易互相饿死，
+# 触发 pacman「10 秒内低于 1 字节/秒就中断」的保护（截图里那串 Operation too slow）。
+if grep -q '^ParallelDownloads' /etc/pacman.conf; then
+  sed -i 's/^ParallelDownloads.*/ParallelDownloads = 5/' /etc/pacman.conf
+else
+  sed -i '/^\[options\]/a ParallelDownloads = 5' /etc/pacman.conf
+fi
+
+pacman-key --init 2>/dev/null || true
+pacman-key --populate archlinux 2>/dev/null || true
+
+# 失败重试：先清掉半截的 .part 文件（不支持 Range 的镜像留着会报 "Cannot resume"），
+# 再把队首镜像转到队尾，下一次换个源当主力。
+rotate_mirrors() {
+  local first
+  first=$(head -n 1 /etc/pacman.d/mirrorlist)
+  tail -n +2 /etc/pacman.d/mirrorlist > /etc/pacman.d/mirrorlist.new
+  echo "$first" >> /etc/pacman.d/mirrorlist.new
+  mv -f /etc/pacman.d/mirrorlist.new /etc/pacman.d/mirrorlist
+  log "  Active mirror is now: $(sed -n 's/^Server = //p' /etc/pacman.d/mirrorlist | head -n 1)"
+}
+
+install_with_retry() {
+  local attempt=1 max=3
+  while true; do
+    rm -f /mnt/var/cache/pacman/pkg/*.part 2>/dev/null || true
+    # 注意：这里绝对不能写成 `yes | pacstrap`。
+    # 本脚本开了 `set -o pipefail`，pacstrap 成功退出时 yes 会拿到 SIGPIPE(141)，
+    # 整条管道被判失败 —— 会“装完了却报安装失败”，2026-12-11 就是这么踩的。
+    # pacstrap 非交互时自带 --noconfirm，stdin 用 /dev/null 就够了。
+    if pacstrap -K /mnt $PKGS < /dev/null; then
+      return 0
+    fi
+    if (( attempt >= max )); then
+      return 1
+    fi
+    warn "Install attempt $attempt/$max failed; clearing incomplete downloads and rotating mirrors..."
+    attempt=$((attempt + 1))
+    rotate_mirrors
+    sleep 3
+  done
+}
+
+# 失败时把日志也留一份到目标盘上，方便事后看（Live 环境 /tmp 在内存里，关机就没了）
+if ! install_with_retry; then
+  mkdir -p /mnt/var/log 2>/dev/null || true
+  cp -a "$LOG_FILE" /mnt/var/log/nvkzen-install.log 2>/dev/null || true
+  die "Base system installation failed (pacstrap, 3 attempts). The full log was copied to /var/log/nvkzen-install.log on the target disk; check the network or try another disk."
+fi
+genfstab -U /mnt >> /mnt/etc/fstab
+
+# 目标系统也用这套已验证可用的源，否则装完 pacman -Syu 会提示 “没有配置服务器”
+install -Dm644 /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist
+log "  ✓ Target mirrorlist written ($(grep -c '^Server' /mnt/etc/pacman.d/mirrorlist) mirrors)"
+
+# --- nvkzen: no Akonadi / PIM stack ---
+# None of the packages above should pull it in, but make sure.
+_akonadi_pkgs=()
+while IFS= read -r _pkg; do
+  [[ -n "$_pkg" ]] && _akonadi_pkgs+=("$_pkg")
+done < <(arch-chroot /mnt pacman -Qq 2>/dev/null | grep -E '^akonadi($|-)' || true)
+if (( ${#_akonadi_pkgs[@]} > 0 )); then
+  log "Removing Akonadi packages: ${_akonadi_pkgs[*]}"
+  if ! arch-chroot /mnt pacman -Rns --noconfirm "${_akonadi_pkgs[@]}"; then
+    warn "Could not remove Akonadi packages automatically (required by another package)."
+  fi
+else
+  log "  ✓ Akonadi/PIM packages are not installed"
+fi
+
+# ============================================================
+#  A. 从 ISO 内置 payload 部署 Azen 应用
+#     （全部安装到目标系统 /opt/nvazen，与 nvazen_update 对齐）
+# ============================================================
+log "Deploying Azen apps (built-in payload)..."
+UH="/mnt/home/$USERNAME"
+UD="$UH/.local/share"
+mkdir -p "$UH/.config" "$UH/.local/bin" "$UD" "$UH/.icons" "$UH/assets" \
+         /mnt/usr/share/applications /mnt/usr/share/pixmaps \
+         /mnt/usr/share/icons/hicolor /mnt/usr/local/bin /mnt/etc
+
+mkdir -p "/mnt$INSTALL_BASE"
+for app in deepterminal azenium archive-manager procmanager naap nvazen-update-gui nvazen-id; do
+  if [[ -d "$PAYLOAD/apps/$app" ]]; then
+    rm -rf "/mnt$INSTALL_BASE/$app"
+    cp -a "$PAYLOAD/apps/$app" "/mnt$INSTALL_BASE/$app"
+    log "  ✓ $app"
+  else
+    warn "  ✗ $app is not in the payload, skipping"
+  fi
+done
+
+# 可执行权限（squashfs 内权限可能受限，这里强制补上）
+for b in archive-manager/archive-manager naap/freeze-manager \
+         nvazen-update-gui/nvazen-update; do
+  chmod +x "/mnt$INSTALL_BASE/$b" 2>/dev/null || true
+done
+
+# 源文件里有些是 600（用户私有文件）；cp -a 到 /opt/nvazen 后属 root，
+# 普通用户读不了 → Azenium 等应用会静默启动失败（2026-12-19 修复）。
+chmod -R a+rX "/mnt$INSTALL_BASE"
+
+# --- nvazen-id（WinVer 风格版本信息弹窗）---
+if [[ -d "/mnt$INSTALL_BASE/nvazen-id" ]]; then
+  install -m755 "/mnt$INSTALL_BASE/nvazen-id/nvazen-id" /mnt/usr/local/bin/nvazen-id
+  mkdir -p /mnt/usr/share/nvazen-id/assets
+  install -m644 "/mnt$INSTALL_BASE/nvazen-id/conf.txt" /mnt/usr/share/nvazen-id/conf.txt
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/." /mnt/usr/share/nvazen-id/assets/
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/nvazen-id.png" /mnt/usr/share/pixmaps/nvazen-id.png
+  cp -a "/mnt$INSTALL_BASE/nvazen-id/assets/nvazen-id-ltsc.png" /mnt/usr/share/pixmaps/nvazen-id-ltsc.png
+  install -m644 "/mnt$INSTALL_BASE/nvazen-id/nvazen-id.desktop" /mnt/usr/share/applications/nvazen-id.desktop
+  log "  ✓ nvazen-id (/usr/local/bin/nvazen-id)"
+else
+  warn "  ✗ nvazen-id is not in the payload, skipping"
+fi
+
+# --- nvazen-doctor（一键诊断：家目录权限 / 图标 / 索引 / 浏览器）---
+if [[ -x /usr/local/bin/nvazen-doctor ]]; then
+  install -m755 /usr/local/bin/nvazen-doctor /mnt/usr/local/bin/nvazen-doctor
+  log "  ✓ nvazen-doctor (/usr/local/bin/nvazen-doctor)"
+else
+  warn "  ✗ nvazen-doctor is not included in the Live image"
+fi
+
+# --- 图标 ---
+cp -a "/mnt$INSTALL_BASE/deepterminal/deepterm.png" /mnt/usr/share/pixmaps/deepterminal.png 2>/dev/null || true
+if [[ -d "/mnt$INSTALL_BASE/azenium/assets/icons/hicolor" ]]; then
+  cp -r "/mnt$INSTALL_BASE/azenium/assets/icons/hicolor/." /mnt/usr/share/icons/hicolor/
+fi
+for s in 48 64 128 256; do
+  mkdir -p "/mnt/usr/share/icons/hicolor/${s}x${s}/apps"
+  cp -a "/mnt$INSTALL_BASE/nvazen-update-gui/assets/icons/$s.png" \
+        "/mnt/usr/share/icons/hicolor/${s}x${s}/apps/org.nvazen.update.png" 2>/dev/null || true
+done
+cp -a "/mnt$INSTALL_BASE/procmanager/assets/icon.svg" /mnt/usr/share/pixmaps/procmanager.svg 2>/dev/null || true
+
+# --- 壁纸：payload 里的全部带上（配置里 Image= 引用的那张必须存在，否则黑屏）---
+mkdir -p /mnt/usr/share/wallpapers/nvazen "$UH/assets"
+cp -a "$PAYLOAD/wallpapers/." /mnt/usr/share/wallpapers/nvazen/
+cp -a "$PAYLOAD/wallpapers/." "$UH/assets/"
+cp -a "$PAYLOAD/etc/icon2.png" /mnt/usr/share/pixmaps/icon2.png 2>/dev/null || true
+cp -a "$PAYLOAD/wallpapers/nvazen11.png" /mnt/usr/share/pixmaps/nvazen11.png 2>/dev/null || true
+
+# --- .desktop 入口（系统级，全部绝对路径）---
+cat > /mnt/usr/share/applications/deepterminal.desktop <<EOF
+[Desktop Entry]
+Version=1.1
+Type=Application
+Name=DeepTerminal
+GenericName=Terminal
+Comment=Native terminal for PowerShell 7, Bash and any shell
+Exec=/usr/local/bin/deepterminal
+Icon=deepterminal
+Terminal=false
+Categories=System;TerminalEmulator;
+Keywords=terminal;shell;console;pwsh;bash;pty;
+StartupNotify=true
+StartupWMClass=DeepTerminal
+EOF
+
+cat > /mnt/usr/share/applications/azenium.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Azenium
+GenericName=Web Browser
+Comment=Azenium - Chromium-based lightweight web browser
+Exec=env QTWEBENGINE_CHROMIUM_FLAGS="--no-proxy-server --disable-quic" python3 /opt/nvazen/azenium/main.py
+Icon=azenium
+Terminal=false
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;azen;
+StartupWMClass=Azenium
+EOF
+
+cat > /mnt/usr/share/applications/org.azendev.ArchiveManager.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=ArchiveManager
+Comment=A Windows 11 style file manager with a built-in code editor and terminal
+Exec=/usr/local/bin/archive-manager %f
+Icon=system-file-manager
+MimeType=inode/directory;
+Categories=Qt;KDE;System;FileManager;
+Terminal=false
+StartupNotify=true
+EOF
+
+cat > /mnt/usr/share/applications/org.nvazen.update.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=NVazen Update
+GenericName=Software Updater
+GenericName[zh_CN]=软件更新器
+Comment=Check and install NVazen updates
+Comment[zh_CN]=检查并安装 NVazen 更新
+Exec=/opt/nvazen/nvazen-update-gui/nvazen-update
+Icon=org.nvazen.update
+Terminal=false
+Categories=System;Qt;
+StartupNotify=false
+EOF
+
+cat > /mnt/usr/share/applications/procmanager.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=ProcManager
+Comment=Windows 11 style process manager for NVazen
+Exec=/usr/bin/python3 /opt/nvazen/procmanager/run.py --desktop --no-browser
+Icon=procmanager
+Terminal=false
+Categories=System;Monitor;
+Keywords=process;task;manager;monitor;
+StartupNotify=true
+EOF
+
+# --- ArchiveManager 启动器（无参数打开主窗口；带目录参数时交给 --url）---
+cat > /mnt/usr/local/bin/archive-manager <<'LAUNCHER'
+#!/bin/sh
+if [ "$#" -gt 0 ]; then
+  exec /opt/nvazen/archive-manager/archive-manager --url "$1"
+fi
+exec /opt/nvazen/archive-manager/archive-manager
+LAUNCHER
+chmod +x /mnt/usr/local/bin/archive-manager
+
+# --- DeepTerminal 启动器（与 nvazen-update post.sh 保持一致）---
+cat > /mnt/usr/local/bin/deepterminal <<'LAUNCHER'
+#!/bin/sh
+exec python3 /opt/nvazen/deepterminal/deepter.py "$@"
+LAUNCHER
+chmod +x /mnt/usr/local/bin/deepterminal
+
+# --- nvazen_update CLI（重点组件）+ 配置文件 ---
+install -m755 "$PAYLOAD/apps/nvazen-update/nvazen_update" /mnt/usr/local/bin/nvazen_update
+cat > /mnt/etc/nvazen-update.conf <<EOF
+# NVazen Update 配置（由安装器生成）
+# 组件路径相对于 INSTALL_BASE，或使用绝对路径
+INSTALL_BASE=/opt/nvazen
+COMPONENTS="DeepTerminal:deepterminal Azenium:azenium ArchiveManager:archive-manager ProcManager:procmanager NAAP:naap NVazenUpdate:nvazen-update-gui"
+EOF
+log "  ✓ nvazen_update CLI + /etc/nvazen-update.conf"
+
+# --- sysfetch（用户级）---
+install -m755 "$PAYLOAD/apps/sysfetch/sysfetch" "$UH/.local/bin/sysfetch"
+mkdir -p "$UD/sysfetch"
+cp -a "$PAYLOAD/apps/sysfetch/assets/." "$UD/sysfetch/"
+log "  ✓ sysfetch"
+
+# --- 用户 shell 环境（home 先于 useradd 存在，故手动提供）---
+cat > "$UH/.bashrc" <<'BASHRC'
+# ~/.bashrc — NVazen
+[[ $- != *i* ]] && return
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
+alias la='ls -A'
+alias ll='ls -lh'
+export PATH="$HOME/.local/bin:$PATH"
+BASHRC
+cat > "$UH/.bash_profile" <<'PROFILE'
+# ~/.bash_profile — NVazen
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+PROFILE
+
+# --- NAAP（预编译二进制 + KWin 脚本 + systemd user 服务）---
+mkdir -p "$UD/kwin/scripts/freeze-manager"
+cp -a "/mnt$INSTALL_BASE/naap/kwin-script/." "$UD/kwin/scripts/freeze-manager/"
+mkdir -p "$UH/.config/systemd/user"
+sed "s|@CMAKE_INSTALL_PREFIX@/bin/freeze-manager|/opt/nvazen/naap/freeze-manager|" \
+  "/mnt$INSTALL_BASE/naap/systemd/naap.service.in" > "$UH/.config/systemd/user/naap.service"
+
+# 首次登录自动完成 systemctl --user enable 与 KWin 重载
+mkdir -p "$UH/.local/bin" "$UH/.config/autostart"
+cat > "$UH/.local/bin/naap-firstboot.sh" <<'FIRST'
+#!/usr/bin/env bash
+# NAAP first-boot: 完成 user session 内的启用步骤后自删
+systemctl --user daemon-reload
+systemctl --user enable --now naap.service
+kwriteconfig6 --file kwinrc --group Plugins --key freeze-managerEnabled true 2>/dev/null || true
+qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null || true
+rm -f "$HOME/.config/autostart/naap-firstboot.desktop"
+FIRST
+chmod +x "$UH/.local/bin/naap-firstboot.sh"
+cat > "$UH/.config/autostart/naap-firstboot.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=NAAP First Boot
+Exec=/home/$USERNAME/.local/bin/naap-firstboot.sh
+Terminal=false
+X-KDE-autostart-phase=2
+EOF
+log "  ✓ NAAP (freeze-manager + KWin script + first-login autostart)"
+
+# ============================================================
+#  B. 完整 Plasma 布局（原样拷贝用户配置）
+# ============================================================
+log "Applying KDE Plasma layout and wallpapers..."
+
+# 壁纸：完全按用户当前配置（不随机、不轮播）
+# 文件已在 A 段复制到 /usr/share/wallpapers/nvazen 和 $UH/assets
+log "Wallpaper: new-wave.png (default)"
+
+# 配置文件 → ~/.config，并把 /home/nvazen 路径统一改为 /home/$USERNAME
+for f in "$PAYLOAD"/plasma/config/*; do
+  base=$(basename "$f")
+  cp -a "$f" "$UH/.config/$base"
+  # kdedefaults 是目录，只对普通配置文件做路径替换
+  if [[ -f "$UH/.config/$base" ]]; then
+    sed -i "s|/home/nvazen|/home/$USERNAME|g" "$UH/.config/$base"
+  fi
+done
+
+# --- Dolphin / Konsole 保持可见（2026-12-12 修订）---
+# 旧版为了让 ArchiveManager / DeepTerminal 当默认应用，用 NoDisplay 把这两个
+# .desktop 藏起来，结果用户看到的是“系统里什么软件都没有”。现在正常显示；
+# 默认应用改由 mimeapps.list / kdeglobals 指定，不需要藏。
+log "  ✓ Dolphin / Konsole visible (default file manager remains ArchiveManager)"
+
+# 默认应用：文件管理器 ArchiveManager、浏览器 Azenium
+cat > "$UH/.config/mimeapps.list" <<'MIME'
+[Default Applications]
+inode/directory=org.azendev.ArchiveManager.desktop
+x-scheme-handler/http=azenium.desktop
+x-scheme-handler/https=azenium.desktop
+x-scheme-handler/about=azenium.desktop
+text/html=azenium.desktop
+
+[Added Associations]
+inode/directory=org.azendev.ArchiveManager.desktop;org.kde.dolphin.desktop;
+MIME
+
+# --- 文件搜索 / 索引：nvkzen 不启用 Baloo 索引 ---
+# Dolphin 依赖 baloo 库，所以包仍然会在，但索引服务不随会话启动。
+# KRunner 的 baloosearch runner 也关闭，避免后台扫描文件。
+cat > "$UH/.config/baloofilerc" <<'BALOO'
+[Basic Settings]
+Indexing-Enabled=false
+BALOO
+cat > "$UH/.config/krunnerrc" <<'KRUNNER'
+[Plugins]
+baloosearchEnabled=false
+KRUNNER
+
+# 开始菜单按钮自定义图片（customButtonImage 引用）
+mkdir -p "$UH/assets"
+cp -a "$PAYLOAD/plasma/menu-button/." "$UH/assets/" 2>/dev/null || true
+
+# 自定义 plasmoids → 用户目录（面板实际用到的）
+mkdir -p "$UD/plasma/plasmoids"
+for p in com.azen.winsearch org.fenestra.menu11 com.azen.clock com.azen.notifycenter \
+         Minimal.chaac.weather luisbocanegra.panel.colorizer; do
+  if [[ -d "$PAYLOAD/plasma/plasmoids/$p" ]]; then
+    rm -rf "$UD/plasma/plasmoids/$p"
+    cp -a "$PAYLOAD/plasma/plasmoids/$p" "$UD/plasma/plasmoids/$p"
+    log "  ✓ plasmoid $p"
+  fi
+done
+
+# 主题资源：用户级 + 系统级各放一份
+mkdir -p "$UD/plasma/desktoptheme" /mnt/usr/share/plasma/desktoptheme
+cp -a "$PAYLOAD/plasma/desktoptheme/." "$UD/plasma/desktoptheme/"
+cp -a "$PAYLOAD/plasma/desktoptheme/." /mnt/usr/share/plasma/desktoptheme/
+
+mkdir -p "$UD/plasma/look-and-feel"
+cp -a "$PAYLOAD/plasma/look-and-feel/." "$UD/plasma/look-and-feel/"
+
+mkdir -p "$UD/color-schemes" /mnt/usr/share/color-schemes
+cp -a "$PAYLOAD/plasma/color-schemes/." "$UD/color-schemes/"
+cp -a "$PAYLOAD/plasma/color-schemes/." /mnt/usr/share/color-schemes/
+
+mkdir -p "$UD/icons" /mnt/usr/share/icons
+cp -a "$PAYLOAD/plasma/icons/." "$UD/icons/"
+cp -a "$PAYLOAD/plasma/icons/." /mnt/usr/share/icons/
+
+mkdir -p "$UH/.icons" /mnt/usr/share/icons
+cp -a "$PAYLOAD/plasma/cursors/." "$UH/.icons/"
+cp -a "$PAYLOAD/plasma/cursors/." /mnt/usr/share/icons/
+
+mkdir -p "$UD/aurorae" /mnt/usr/share/aurorae
+cp -a "$PAYLOAD/plasma/aurorae/." "$UD/aurorae/"
+cp -a "$PAYLOAD/plasma/aurorae/." /mnt/usr/share/aurorae/
+
+mkdir -p "$UD/sounds" /mnt/usr/share/sounds
+cp -a "$PAYLOAD/plasma/sounds/." "$UD/sounds/"
+cp -a "$PAYLOAD/plasma/sounds/." /mnt/usr/share/sounds/
+
+# 系统级主题/图标由 root 持有，普通用户必须能读（挡住 600 权限文件）
+for d in /mnt/usr/share/icons /mnt/usr/share/plasma/desktoptheme \
+         /mnt/usr/share/plasma/look-and-feel /mnt/usr/share/color-schemes \
+         /mnt/usr/share/aurorae /mnt/usr/share/sounds \
+         /mnt/usr/share/wallpapers/nvazen; do
+  [[ -d "$d" ]] && chmod -R a+rX "$d"
+done
+
+# 图标主题自检：Fluent-dark 的 scalable/256/16-status 等是指向 Fluent 的
+# 符号链接；只带 Fluent-dark 会全部断链 → 应用图标大面积消失（2026-12-19 根因）。
+if [[ -d /mnt/usr/share/icons/Fluent-dark/scalable/apps && \
+      -d /mnt/usr/share/icons/Fluent/scalable/apps ]]; then
+  log "  ✓ Icon themes Fluent-dark + Fluent complete"
+else
+  warn "  ✗ Icon themes incomplete: /usr/share/icons/Fluent is missing (Fluent-dark symlinks will break)"
+fi
+
+# os-release 品牌标识
+cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
+log "  ✓ Plasma layout, themes and wallpapers applied"
+
+# ============================================================
+#  B2. 开箱即用的桌面
+#      * XDG 用户目录（Desktop/Downloads/...）
+#      * 桌面快捷方式：装了什么就摆什么
+#      * 任务栏钉选 / 开始菜单固定项：按“目标系统真的存在”再过滤一遍
+# ============================================================
+log "Setting up desktop icons and the start menu..."
+
+# --- XDG 用户目录 ---
+# 不依赖首次登录时 xdg-user-dirs-update 的时机：如果 Plasma 先读 Desktop 目录，
+# 而 ~/Desktop 还不存在，桌面就会显示为空（2026-12-11 那版的“桌面什么都没有”）。
+for d in Desktop Downloads Documents Pictures Music Videos Public Templates; do
+  mkdir -p "$UH/$d"
+done
+cat > "$UH/.config/user-dirs.dirs" <<'XDD'
+# 由 nvkzen-install 生成
+XDG_DESKTOP_DIR="$HOME/Desktop"
+XDG_DOWNLOAD_DIR="$HOME/Downloads"
+XDG_DOCUMENTS_DIR="$HOME/Documents"
+XDG_MUSIC_DIR="$HOME/Music"
+XDG_PICTURES_DIR="$HOME/Pictures"
+XDG_VIDEOS_DIR="$HOME/Videos"
+XDG_PUBLICSHARE_DIR="$HOME/Public"
+XDG_TEMPLATES_DIR="$HOME/Templates"
+XDD
+case "$LOCALE" in
+  zh_CN*) printf 'zh_CN\n' > "$UH/.config/user-dirs.locale" ;;
+  *)      printf 'en_US\n' > "$UH/.config/user-dirs.locale" ;;
+esac
+
+# --- 桌面快捷方式（与任务栏钉选同一份清单）---
+DESKTOP_APPS=(
+  org.azendev.ArchiveManager
+  deepterminal
+  azenium
+  firefox
+  org.kde.dolphin
+  org.kde.konsole
+  org.kde.kate
+  systemsettings
+  procmanager
+  org.nvazen.update
+)
+DESKTOP_INSTALLED=()
+for d in "${DESKTOP_APPS[@]}"; do
+  if [[ -f "/mnt/usr/share/applications/$d.desktop" ]]; then
+    cp -a "/mnt/usr/share/applications/$d.desktop" "$UH/Desktop/$d.desktop"
+    # Plasma 会给 ~/Desktop 里“不可执行”的 .desktop 加一个红色感叹号（未信任）；
+    # chmod +x 之后就是正常图标，双击直接启动
+    chmod +x "$UH/Desktop/$d.desktop"
+    DESKTOP_INSTALLED+=("$d")
+  else
+    warn "Desktop shortcut skipped: $d.desktop is not installed"
+  fi
+done
+log "  ✓ Desktop shortcuts (${#DESKTOP_INSTALLED[@]}): ${DESKTOP_INSTALLED[*]}"
+
+# --- 开始菜单固定项：只写“目标系统里真的有”的 ---
+# 2026-12-21：面板只保留 NVazenMenu + Azen Search，不再写任何任务栏钉选
+# （之前 icontasks 在某些机器上会显示空图标）。开始菜单的常用应用仍保留。
+python3 - "$UH/.config/plasma-org.kde.plasma.desktop-appletsrc" "/mnt/usr/share/applications" <<'PYFILTER'
+import re
+import sys
+from pathlib import Path
+
+cfg = Path(sys.argv[1])
+appdir = Path(sys.argv[2])
+if not cfg.exists():
+    sys.exit(0)
+
+favs = ['deepterminal', 'azenium', 'firefox', 'org.azendev.ArchiveManager',
+        'org.kde.dolphin', 'org.kde.konsole', 'org.kde.kate', 'systemsettings']
+favs = [a for a in favs if (appdir / f'{a}.desktop').exists()]
+
+s = cfg.read_text(encoding='utf-8')
+s = re.sub(r'(?m)^launchers=.*\n?', '', s)
+s = re.sub(r'(?m)^favoriteApps=.*$',
+           'favoriteApps=' + ','.join(f'applications:{a}.desktop' for a in favs), s)
+cfg.write_text(s, encoding='utf-8')
+print(f'  ✓ Start menu favorites: {len(favs)} installed apps')
+PYFILTER
+
+# ============================================================
+#  C. chroot 配置
+# ============================================================
+log "Configuring system (chroot)..."
+arch-chroot /mnt /bin/bash -e <<CHROOT_EOF
+ln -sf /usr/share/zoneinfo/${TIMEZONE} /etc/localtime
+hwclock --systohc
+echo "${LOCALE} UTF-8" > /etc/locale.gen
+locale-gen
+# 目标系统的 pacman 密钥环：pacstrap -K 只建了空环（Live 里没有可复制的 keyring），
+# 不 populate 的话装完系统 pacman -Syu 会全部“unknown trust”验签失败。
+pacman-key --populate archlinux 2>/dev/null || echo "WARN: pacman-key --populate failed; run it manually after installation"
+echo "LANG=${LOCALE}" > /etc/locale.conf
+echo "KEYMAP=${KEYMAP}" > /etc/vconsole.conf
+echo "${HOSTNAME}" > /etc/hostname
+cat > /etc/hosts <<HOSTS
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   ${HOSTNAME}.localdomain ${HOSTNAME}
+HOSTS
+
+# 密码设置
+echo "root:${ROOT_PASS}" | chpasswd
+if ! id "${USERNAME}" &>/dev/null; then
+  useradd -m -G wheel,video,audio,storage,optical -s /bin/bash "${USERNAME}"
+fi
+echo "${USERNAME}:${USER_PASS}" | chpasswd
+echo "%wheel ALL=(ALL:ALL) ALL" > /etc/sudoers.d/10-wheel
+chmod 440 /etc/sudoers.d/10-wheel
+rm -f /etc/machine-id
+systemd-machine-id-setup
+systemctl enable NetworkManager
+# 登录界面：Plasma Login（plasmalogin）——service 自带 Alias=display-manager.service，
+# enable 之后 /etc/systemd/system/display-manager.service 会指向它（SDDM 不再安装）
+systemctl enable plasmalogin
+# 蓝牙（bluez 已安装）
+systemctl enable bluetooth 2>/dev/null || true
+# 打印（cups 已安装；socket 激活即可，不用常驻）
+systemctl enable cups.socket 2>/dev/null || true
+
+# 说明：正常版曾经把 IgnorePkg 插在 [core] 段里（pacman 只警告、不生效）。
+# nvkzen 不锁内核/glibc，避免 Rolling 下的 partial upgrade 风险。
+
+# 家目录归属：这些文件是在 Live 环境（root）里写进 /mnt/home 的，而 Live
+# 里并没有 $USERNAME 用户——在 Live 里 chown 会静默失败，装好的系统家目录
+# 全是 root 的（浏览器建不了 profile、Baloo 写不了索引）。
+# 必须在 chroot 里、useradd 之后执行（2026-12-19 根因修复）。
+chown -R "${USERNAME}:${USERNAME}" "/home/${USERNAME}"
+chmod -R u+rwX "/home/${USERNAME}"
+if [[ "\$(stat -c '%U' "/home/${USERNAME}")" != "${USERNAME}" ]]; then
+  echo "ERROR: /home/${USERNAME} is not owned by ${USERNAME}" >&2
+  exit 1
+fi
+echo "OK   home directory ownership -> ${USERNAME}"
+if runuser -u "${USERNAME}" -- test -w "/home/${USERNAME}"; then
+  echo "OK   home directory is writable"
+else
+  echo "ERROR: /home/${USERNAME} is not writable" >&2
+  exit 1
+fi
+
+# nvkzen is btrfs-only; the btrfs hook is required in the initramfs.
+sed -i 's/^HOOKS=.*/HOOKS=(base udev autodetect modconf block filesystems keyboard fsck)/' /etc/mkinitcpio.conf
+mkinitcpio -P
+
+grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=NVazen --recheck
+grep -q '^GRUB_DISABLE_OS_PROBER' /etc/default/grub || echo "GRUB_DISABLE_OS_PROBER=false" >> /etc/default/grub
+grub-mkconfig -o /boot/grub/grub.cfg
+
+update-desktop-database /usr/share/applications 2>/dev/null || true
+update-desktop-database /usr/local/share/applications 2>/dev/null || true
+CHROOT_EOF
+
+# ============================================================
+#  D. 收尾：用户目录归属 + 依赖验证
+# ============================================================
+log "Verifying home directory ownership..."
+arch-chroot /mnt /bin/bash -c '
+  U="$1"
+  owner=$(stat -c "%U" "/home/$U")
+  if [ "$owner" = "$U" ]; then echo "OK   home directory ownership -> $U"; else echo "WARN home directory is still owned by $owner"; fi
+  if runuser -u "$U" -- test -w "/home/$U/.config"; then echo "OK   home directory is writable"; else echo "WARN home directory is not writable"; fi
+  if runuser -u "$U" -- test -r /opt/nvazen/azenium/main.py; then echo "OK   Azenium sources are readable by the user"; else echo "WARN Azenium sources are not readable"; fi
+' _ "$USERNAME" 2>&1 | tee -a "$LOG_FILE" || warn "Home directory verification failed"
+
+log "Verifying Azen app dependencies..."
+arch-chroot /mnt /bin/bash -c '
+  for mod in "PyQt6:azenium" "PyQt6.QtWebEngineWidgets:azenium" "pyte:deepterminal" "psutil:procmanager"; do
+    m="${mod%%:*}"; n="${mod##*:}"
+    if python3 -c "import $m" 2>/dev/null; then
+      echo "OK   dependency $m ($n)"
+    else
+      echo "WARN dependency $m ($n) is missing"
+    fi
+  done
+  for b in /opt/nvazen/archive-manager/archive-manager /opt/nvazen/naap/freeze-manager \
+           /opt/nvazen/nvazen-update-gui/nvazen-update; do
+    if [ -x "$b" ] && ! ldd "$b" 2>/dev/null | grep -q "not found"; then
+      echo "OK   binary $b"
+    else
+      echo "WARN binary $b is missing libraries or is not executable"
+    fi
+  done
+' 2>&1 | tee -a "$LOG_FILE" || warn "Dependency verification failed"
+
+log "Verifying desktop and login screen..."
+arch-chroot /mnt /bin/bash -c '
+  dm=$(readlink -f /etc/systemd/system/display-manager.service 2>/dev/null || true)
+  if [[ "$dm" == *plasmalogin.service ]]; then
+    echo "OK   login screen -> plasmalogin"
+  else
+    echo "WARN display-manager is not pointing to plasmalogin ($dm)"
+  fi
+  if pacman -Qq sddm >/dev/null 2>&1; then
+    echo "WARN sddm is still installed"
+  else
+    echo "OK   sddm is not installed"
+  fi
+  for p in dolphin konsole kate ark gwenview okular kcalc firefox systemsettings; do
+    pacman -Qq "$p" >/dev/null 2>&1 && echo "OK   core app $p" || echo "WARN core app $p is not installed"
+  done
+  if [ -x /usr/local/bin/nvazen-id ] && [ -f /usr/share/nvazen-id/conf.txt ]; then
+    echo "OK   nvazen-id: $(/usr/local/bin/nvazen-id --text 2>/dev/null | tr '\n' ' ')"
+  else
+    echo "WARN nvazen-id is not installed"
+  fi
+  if [ -d /usr/share/icons/Fluent-dark/scalable/apps ] && [ -d /usr/share/icons/Fluent/scalable/apps ]; then
+    echo "OK   icon themes Fluent-dark + Fluent"
+  else
+    echo "WARN icon theme Fluent is missing (Fluent-dark symlinks will break)"
+  fi
+' 2>&1 | tee -a "$LOG_FILE" || warn "Desktop verification failed"
+log "  ✓ Desktop shortcuts: $(find "$UH/Desktop" -maxdepth 1 -name '*.desktop' 2>/dev/null | wc -l)"
+
+log "Verifying indexing and browsers..."
+arch-chroot /mnt /bin/bash -c '
+  U="$1"
+  if grep -q "^Indexing-Enabled=false" "/home/$U/.config/baloofilerc" 2>/dev/null; then
+    echo "OK   Baloo file indexing is disabled"
+  else
+    echo "WARN baloofilerc does not disable indexing"
+  fi
+  if pacman -Qq 2>/dev/null | grep -qE "^akonadi($|-)"; then
+    echo "WARN Akonadi packages are still installed"
+  else
+    echo "OK   Akonadi/PIM is not installed"
+  fi
+  if runuser -u "$U" -- python3 -c "from PyQt6.QtWebEngineWidgets import QWebEngineView" 2>/dev/null; then
+    echo "OK   QtWebEngine imports as the user"
+  else
+    echo "WARN QtWebEngine import failed"
+  fi
+  if runuser -u "$U" -- firefox --version >/dev/null 2>&1; then
+    echo "OK   Firefox runs as the user"
+  else
+    echo "WARN Firefox could not run as the user"
+  fi
+  bad=$(find /opt/nvazen -type f ! -perm -004 2>/dev/null | wc -l)
+  if [ "$bad" -eq 0 ]; then echo "OK   all files under /opt/nvazen are world-readable"; else echo "WARN $bad files under /opt/nvazen are not world-readable"; fi
+' _ "$USERNAME" 2>&1 | tee -a "$LOG_FILE" || warn "Indexing/browser verification failed"
+
+log "Cleaning up and finishing..."
+# 安装日志留一份在目标盘，重启后还能排查（之前只在失败时保存）
+install -Dm644 "$LOG_FILE" /mnt/var/log/nvkzen-install.log 2>/dev/null || true
+# 目标盘上的 pacman 包缓存装完就没用了（完整桌面约 4.5G），别占着磁盘
+if [[ -d /mnt/var/cache/pacman/pkg ]]; then
+  _freed=$(du -sh /mnt/var/cache/pacman/pkg 2>/dev/null | cut -f1 || echo '?')
+  rm -rf /mnt/var/cache/pacman/pkg/* 2>/dev/null || true
+  log "  Removed package cache (about $_freed)"
+fi
+sync
+swapoff -a 2>/dev/null || true
+umount -R /mnt 2>/dev/null || umount -l /mnt 2>/dev/null || true
+log "✅ nvkzen installation complete! Reboot to enter your desktop."

@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# nvkzen live launcher: run the terminal installer on the live console and
+# offer retry / reboot when it exits.
+set -u
+
+export LANG=C.UTF-8
+export TERM="${TERM:-kmscon}"
+
+clear_screen() {
+  printf '\033[2J\033[H'
+}
+
+while true; do
+  clear_screen
+  /usr/local/bin/nvkzen-install
+  status=$?
+
+  if (( status == 0 )); then
+    printf '%s\n' "nvkzen installation finished. / nvkzen 安装完成。"
+    printf '%s\n' "Press Enter to reboot, or type 'install' to run the installer again, or 'poweroff' (输入中文：重启/重新安装/关机)。"
+  else
+    printf '%s\n' "nvkzen installer exited with status $status. / nvkzen 安装器退出，状态码 $status。"
+    printf '%s\n' "Press Enter to run the installer again, or type 'reboot' or 'poweroff' (输入中文：重新安装/重启/关机)。"
+  fi
+
+  while true; do
+    IFS= read -r action || exit 0
+    action="${action,,}"
+    case "$action" in
+      "")
+        if (( status == 0 )); then
+          systemctl reboot
+          exit 0
+        fi
+        break
+        ;;
+      install|i|重新安装)
+        break
+        ;;
+      reboot|r|重启)
+        systemctl reboot
+        exit 0
+        ;;
+      poweroff|p|关机)
+        systemctl poweroff
+        exit 0
+        ;;
+      *)
+        printf '%s\n' "Unknown choice. Press Enter, 'install', 'reboot' or 'poweroff'. / 无效输入：按 Enter、install、reboot 或 poweroff。"
+        ;;
+    esac
+  done
+done

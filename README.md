@@ -6,7 +6,8 @@
 ![License](https://img.shields.io/badge/License-LGPL--2.1-blue)
 
 The official installer for **NVazen Linux** — a lightweight, Windows 11-inspired
-desktop distribution built on Arch Linux.
+desktop distribution built on Arch Linux — and for the **nvkzen** terminal-only
+live installer variant.
 
 This repository contains the components that run inside the NVazen live ISO:
 
@@ -17,6 +18,8 @@ This repository contains the components that run inside the NVazen live ISO:
 | `nvazen-install-ltsc` | LTSC | Core engine for the LTSC edition (2026.12.12+). Online-only; installs a complete KDE base desktop, not just the Azen apps. Supports choosing `linux` or `linux-lts` and either automatic whole-disk partitioning or existing partitions. |
 | `nvazen-gui-ltsc` | LTSC | OOBE wizard for the LTSC edition (LTSC branding, network page retries automatically, kernel and partition-mode selection, complete Chinese UI). |
 | `nvazen-doctor-ltsc` | LTSC | Read-only diagnostic helper, installed as `/usr/local/bin/nvazen-doctor`. Writes one report covering home ownership, icon themes, file indexing, browsers, failed units and key package versions. |
+| `nvkzen-install` | nvkzen | Plain-terminal forward prompts, Linux-only/Btrfs-only installation engine. English/Chinese prompts; installs the same KDE desktop payload without Baloo indexing or Akonadi. |
+| `nvkzen-live` | nvkzen | Live-console launcher: runs `nvkzen-install` on tty1 and offers retry/reboot when it exits. |
 | `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
 
 ## Two editions
@@ -92,6 +95,36 @@ system is different from the rolling one:
 - **Verification output.** The installer prints the final dependency check,
   the login-manager target, the missing base apps and the desktop shortcut count
   to `/tmp/nvazen-install.log`.
+
+## nvkzen terminal edition (2026.12.22+)
+
+`nvkzen` is a terminal-first live variant built from the same KDE desktop
+payload as LTSC, installed by `nvkzen-install`:
+
+- **No desktop on the live medium.** The live ISO uses a kmscon console on tty1
+  with the `WenQuanYi Micro Hei Mono` font, so English and Chinese text both
+  render. `nvkzen-live` starts the installer automatically and offers
+  retry/reboot after it exits.
+- **Simple question flow.** The prompts are:
+  language → hostname → username → password → root password → install mode/disk
+  → timezone → keymap → summary → `start to install?`. Pressing Enter accepts the
+  shown defaults (`nvazen` for hostname/username, `Australia/Sydney` timezone,
+  `us` keymap, `auto` mode when only one usable disk exists). Passwords are shown
+  while typing, matching the terminal design.
+- **Linux only, Btrfs only.** The installed system always gets the `linux`
+  kernel and a Btrfs root with `@`/`@home` subvolumes; there is no `linux-lts`
+  or ext4 choice.
+- **Lighter desktop session.** Baloo file indexing is disabled
+  (`Indexing-Enabled=false`, KRunner's `baloosearch` runner off) and Akonadi/PIM
+  packages are excluded/removed. Dolphin still depends on the Baloo library, so
+  the package itself remains, but no indexing service is started. The rest of
+  the KDE payload and the NVazen branding of the installed system are unchanged.
+- **Existing-partition support is kept.** `auto` erases a whole internal disk;
+  `manual` lets the user choose existing EFI/root/swap partitions. Live, USB and
+  Ventoy disks are excluded/refused as in the LTSC installer.
+- **Automation.** With `NV_NONINTERACTIVE=1` the prompt flow is skipped and the
+  existing `NV_*` environment variables (plus `NV_YES=1`) can drive an unattended
+  install.
 
 ## 2026-12-19 fixes
 
