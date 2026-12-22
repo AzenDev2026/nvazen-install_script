@@ -34,6 +34,7 @@ SWAP_PART="${NV_SWAP_PART:-}"
 UI_LANG="${NV_UI_LANG:-en}"
 NV_YES="${NV_YES:-0}"
 NV_NONINTERACTIVE="${NV_NONINTERACTIVE:-0}"
+NETWORK_SUMMARY="${NETWORK_SUMMARY:-}"
 
 PAYLOAD="/usr/local/share/nvazen/payload"
 INSTALL_BASE="/opt/nvazen"
@@ -392,6 +393,204 @@ choose_partition_path() {
   done
 }
 
+wifi_scan_entries() {
+  local iface="$1"
+  nmcli -t -f SSID,SIGNAL,SECURITY device wifi list ifname "$iface" 2>/dev/null |
+  python3 -c '
+import sys
+
+def split_terse(line):
+    fields = []
+    current = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            current.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    fields.append("".join(current))
+    return fields
+
+best = {}
+for raw in sys.stdin:
+    parts = split_terse(raw.rstrip("\n"))
+    if len(parts) < 3:
+        continue
+    ssid, sig_s, security = parts[0], parts[1], parts[2]
+    if not ssid:
+        continue
+    try:
+        signal = int(sig_s)
+    except ValueError:
+        signal = 0
+    old = best.get(ssid)
+    if old is None or signal > old[1]:
+        best[ssid] = (ssid, signal, security)
+
+for ssid, signal, security in sorted(best.values(), key=lambda item: (-item[1], item[0])):
+    print(f"{ssid}\t{signal}\t{security}")
+'
+}
+
+nvkzen_network_ensure() {
+  local interactive=0 wifi_iface ssid sig sec answer password=""
+  local ssids=() sigs=() secs=() selected_ssid="" selected_sec=""
+  local i=0 display_sec=""
+
+  [[ "$NV_NONINTERACTIVE" != "1" && -t 0 ]] && interactive=1
+
+  if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+    NETWORK_SUMMARY="${NETWORK_SUMMARY:-online}"
+    return 0
+  fi
+
+  if [[ "$interactive" == "1" ]]; then
+    ui_print_line "$(ui_t "正在检查网络连接..." "Checking network connectivity...")"
+  else
+    log "Checking network connectivity (nvkzen is online-install only)..."
+  fi
+  systemctl start NetworkManager 2>/dev/null || true
+  for _ in {1..5}; do
+    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+      NETWORK_SUMMARY="${NETWORK_SUMMARY:-online}"
+      if [[ "$interactive" == "1" ]]; then
+        ui_print_line "$(ui_t "网络已连接。" "Network is online.")"
+      fi
+      return 0
+    fi
+    sleep 2
+  done
+
+  if [[ "$interactive" == "0" ]]; then
+    die "No network connection detected. Connect Ethernet/Wi-Fi and retry (nvkzen is online-install only)."
+  fi
+
+  command -v rfkill >/dev/null 2>&1 && rfkill unblock wifi 2>/dev/null || true
+  wifi_iface="$(nmcli -t -f DEVICE,TYPE device 2>/dev/null |
+                awk -F: '$2 == "wifi" {print $1; exit}' || true)"
+
+  while [[ -z "$wifi_iface" ]]; do
+    ui_question "$(ui_t "没有找到 Wi-Fi 网卡。请接入网线后按 Enter 重试，或输入 q 退出。" \
+                       "No Wi-Fi adapter found. Connect Ethernet and press Enter to retry, or type q to quit.")"
+    ui_read
+    case "${REPLY,,}" in
+      q)
+        ui_print_line "$(ui_t "已取消。" "Cancelled.")"
+        exit 1
+        ;;
+    esac
+    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+      NETWORK_SUMMARY="${NETWORK_SUMMARY:-online}"
+      return 0
+    fi
+    wifi_iface="$(nmcli -t -f DEVICE,TYPE device 2>/dev/null |
+                  awk -F: '$2 == "wifi" {print $1; exit}' || true)"
+  done
+
+  while true; do
+    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+      NETWORK_SUMMARY="${NETWORK_SUMMARY:-online}"
+      return 0
+    fi
+    nmcli device wifi rescan ifname "$wifi_iface" 2>/dev/null || true
+    sleep 2
+    ssids=()
+    sigs=()
+    secs=()
+    while IFS=$'\t' read -r ssid sig sec; do
+      [[ -n "$ssid" ]] || continue
+      ssids+=("$ssid")
+      sigs+=("$sig")
+      secs+=("$sec")
+    done < <(wifi_scan_entries "$wifi_iface")
+
+    if (( ${#ssids[@]} == 0 )); then
+      ui_question "$(ui_t "没有扫描到 Wi-Fi 网络。按 Enter 重新扫描，或输入 q 退出。" \
+                         "No Wi-Fi networks found. Press Enter to rescan, or type q to quit.")"
+      ui_read
+      case "${REPLY,,}" in
+        q)
+          ui_print_line "$(ui_t "已取消。" "Cancelled.")"
+          exit 1
+          ;;
+      esac
+      continue
+    fi
+
+    ui_question "$(ui_t "选择 Wi-Fi 网络-" "choose a Wi-Fi network-")"
+    for ((i = 0; i < ${#ssids[@]}; i++)); do
+      display_sec="${secs[$i]}"
+      if [[ "$display_sec" == "--" || -z "$display_sec" ]]; then
+        display_sec="$(ui_t "开放" "open")"
+      fi
+      printf '  %d) %s  [%s %s%%  %s]\n' \
+        "$((i + 1))" "${ssids[$i]}" "$(ui_t "信号" "signal")" "${sigs[$i]}" "$display_sec" > "$UI_TTY"
+    done
+    ui_print_line "  0) $(ui_t "重新扫描" "rescan")"
+    ui_read
+    answer="${REPLY//[[:space:]]/}"
+    case "$answer" in
+      0)
+        continue
+        ;;
+      q|Q)
+        ui_print_line "$(ui_t "已取消。" "Cancelled.")"
+        exit 1
+        ;;
+    esac
+    if [[ "$answer" =~ ^[0-9]+$ ]] &&
+       (( answer >= 1 && answer <= ${#ssids[@]} )); then
+      selected_ssid="${ssids[$((answer - 1))]}"
+      selected_sec="${secs[$((answer - 1))]}"
+    else
+      ui_error "请输入列表中的数字" "Enter a number from the list."
+      continue
+    fi
+
+    password=""
+    if [[ "$selected_sec" != "--" && -n "$selected_sec" ]]; then
+      while true; do
+        ui_question "$(ui_t "Wi-Fi 密码-" "Wi-Fi password-")"
+        printf '%s ' "$UI_PROMPT" > "$UI_TTY"
+        IFS= read -r -s password < "$UI_TTY" || exit 1
+        printf '\n' > "$UI_TTY"
+        [[ -n "$password" ]] && break
+        ui_error "Wi-Fi 密码不能为空" "Wi-Fi password cannot be empty."
+      done
+    fi
+
+    ui_print_line "$(ui_t "正在连接 Wi-Fi: $selected_ssid" "Connecting to Wi-Fi: $selected_ssid")"
+    if [[ -n "$password" ]]; then
+      if ! nmcli device wifi connect "$selected_ssid" password "$password" ifname "$wifi_iface"; then
+        ui_error "Wi-Fi 连接失败，请重试" "Wi-Fi connection failed; try again."
+        continue
+      fi
+    else
+      if ! nmcli device wifi connect "$selected_ssid" ifname "$wifi_iface"; then
+        ui_error "Wi-Fi 连接失败，请重试" "Wi-Fi connection failed; try again."
+        continue
+      fi
+    fi
+
+    ui_print_line "$(ui_t "正在检查互联网..." "Checking internet connectivity...")"
+    for _ in {1..10}; do
+      if ping -c 1 -W 2 archlinux.org &>/dev/null; then
+        WIFI_SSID="$selected_ssid"
+        NETWORK_SUMMARY="wifi:$selected_ssid"
+        return 0
+      fi
+      sleep 2
+    done
+    ui_error "已连接 Wi-Fi，但无法访问互联网" "Connected to Wi-Fi, but the internet is unreachable."
+  done
+}
+
 nvkzen_prompt_config() {
   local answer
 
@@ -535,6 +734,9 @@ nvkzen_prompt_config() {
     ui_error "键盘布局不存在（例如 us）" "Keymap not found (e.g. us)."
   done
 
+  # Connectivity is set up before the summary/info-checking confirmation.
+  nvkzen_network_ensure
+
   # Summary
   ui_print_line "$(ui_t "正在检查信息!" "info checking!")"
   ui_print_line "user:$USERNAME"
@@ -557,6 +759,7 @@ nvkzen_prompt_config() {
   fi
   ui_print_line "timezone:$TIMEZONE"
   ui_print_line "keymap:$KEYMAP"
+  ui_print_line "network:${NETWORK_SUMMARY:-online}"
   ui_print_line "fs:btrfs"
   ui_print_line "kernel:linux"
   if [[ "$PART_MODE" == "auto" ]]; then
@@ -688,62 +891,8 @@ if [[ "${NV_YES:-0}" != "1" ]]; then
   [[ "$ans" == "YES" ]] || die "Cancelled by user."
 fi
 
-# --- 自动配网模块 ---
-check_and_connect_network() {
-  log "Checking network connectivity (nvkzen is online-install only)..."
-  # 给 DHCP / NetworkManager 一点时间，最多约 16 秒
-  for _ in {1..8}; do
-    if ping -c 1 -W 2 archlinux.org &>/dev/null; then
-      log "Network is online, continuing."
-      return 0
-    fi
-    sleep 2
-  done
-
-  # GUI 模式（stdin 非终端）：不读交互输入，直接给出明确指引
-  if [[ ! -t 0 ]]; then
-    die "No network connection detected. Go back to the installer's network page, connect Wi-Fi or Ethernet, and try again."
-  fi
-
-  warn "No network connection detected; starting NetworkManager..."
-  systemctl start NetworkManager
-  sleep 2
-
-  # 管道 + pipefail 时会因为 grep 没匹配而让整个赋值失败，所以补 || true
-  WIFI_IFACE=$(nmcli -t -f DEVICE,TYPE device 2>/dev/null | grep ":wifi" | cut -d: -f1 | head -n 1 || true)
-
-  if [[ -z "$WIFI_IFACE" ]]; then
-    warn "No Wi-Fi adapter found. Check the Ethernet connection or configure the network manually."
-    return 1
-  fi
-
-  log "Scanning for Wi-Fi networks ($WIFI_IFACE)..."
-  nmcli device wifi rescan ifname "$WIFI_IFACE" 2>/dev/null || true
-  sleep 2
-  nmcli -f SSID,SIGNAL,SECURITY device wifi list ifname "$WIFI_IFACE"
-
-  echo ""
-  read -rp "Enter the Wi-Fi SSID to connect to: " WIFI_SSID
-  [[ -n "$WIFI_SSID" ]] || die "No Wi-Fi SSID entered, exiting."
-
-  read -rsp "Enter the Wi-Fi password (press Enter if open): " WIFI_PASS; echo
-
-  log "Connecting to Wi-Fi: $WIFI_SSID ..."
-  if [[ -z "$WIFI_PASS" ]]; then
-    nmcli device wifi connect "$WIFI_SSID" ifname "$WIFI_IFACE" || die "Wi-Fi connection failed."
-  else
-    nmcli device wifi connect "$WIFI_SSID" password "$WIFI_PASS" ifname "$WIFI_IFACE" || die "Wi-Fi connection failed."
-  fi
-
-  for _ in {1..6}; do
-    ping -c 1 -W 3 archlinux.org &>/dev/null && { log "Wi-Fi is online, continuing."; return 0; }
-    sleep 2
-  done
-  die "Cannot reach the internet. Check the network settings."
-}
-
-# --- nvkzen 仅联网安装 ---
-check_and_connect_network
+# --- 自动配网 / 在线检查（交互式配网已在 info checking 前完成）---
+nvkzen_network_ensure
 
 # --- Partitioning & formatting ---
 # The live desktop's automounter can remount a partition right after the

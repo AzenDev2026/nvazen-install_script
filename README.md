@@ -107,10 +107,15 @@ payload as LTSC, installed by `nvkzen-install`:
   retry/reboot after it exits.
 - **Simple question flow.** The prompts are:
   language → hostname → username → password → root password → install mode/disk
-  → timezone → keymap → summary → `start to install?`. Pressing Enter accepts the
+  → timezone → keymap → network → summary → `start to install?`. Pressing Enter accepts the
   shown defaults (`nvazen` for hostname/username, `Australia/Sydney` timezone,
-  `us` keymap, `auto` mode when only one usable disk exists). Passwords are shown
-  while typing, matching the terminal design.
+  `us` keymap, `auto` mode when only one usable disk exists). System passwords
+  are shown while typing to match the terminal design; the Wi-Fi password is
+  hidden.
+- **Wi-Fi before info checking.** If there is no Ethernet, the installer lists
+  nearby Wi-Fi networks by number; the user enters only the number (so Chinese
+  SSIDs never have to be typed), then the password. The connection is verified
+  before the `info checking!` summary.
 - **Linux only, Btrfs only.** The installed system always gets the `linux`
   kernel and a Btrfs root with `@`/`@home` subvolumes; there is no `linux-lts`
   or ext4 choice.
