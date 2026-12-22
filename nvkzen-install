@@ -1363,6 +1363,11 @@ if [[ -s "$PAYLOAD/etc/os-release" ]]; then
   cp -a "$PAYLOAD/etc/os-release" /mnt/etc/os-release
   _osrel_pretty="$(sed -n 's/^PRETTY_NAME="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$PAYLOAD/etc/os-release" | head -n 1)"
   log "  ✓ os-release identity: ${_osrel_pretty:-unknown}"
+  if grep -q '^ID=nvkzen$' /mnt/etc/os-release; then
+    log "  ✓ /etc/os-release identifies as nvkzen"
+  else
+    warn "/etc/os-release does not have ID=nvkzen"
+  fi
 else
   warn "os-release resource is missing: $PAYLOAD/etc/os-release"
 fi
