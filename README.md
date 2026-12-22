@@ -22,7 +22,7 @@ This repository contains the components that run inside the NVazen live ISO:
 | `nvkzen-live` | nvkzen | Live-console launcher: runs `nvkzen-install` on tty1 and offers retry/reboot/shell when it exits. |
 | `nvazen-installer.desktop` | both | KDE autostart entry used by the live ISO. |
 
-## Two editions
+## Rolling and LTSC editions
 
 | | Rolling | LTSC |
 | --- | --- | --- |

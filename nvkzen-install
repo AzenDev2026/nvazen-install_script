@@ -558,6 +558,13 @@ nvkzen_prompt_config() {
   ui_print_line "keymap:$KEYMAP"
   ui_print_line "fs:btrfs"
   ui_print_line "kernel:linux"
+  if [[ "$PART_MODE" == "auto" ]]; then
+    ui_print_line "$(ui_t "警告：自动模式将擦除整块磁盘 $TARGET_DISK。" \
+                         "WARNING: auto mode will erase the whole disk $TARGET_DISK.")"
+  else
+    ui_print_line "$(ui_t "注意：根分区和交换分区将被格式化。" \
+                         "NOTE: the root and selected swap partitions will be formatted.")"
+  fi
 
   ui_question "$(ui_t "开始安装吗?" "start to install?")"
   ui_read
