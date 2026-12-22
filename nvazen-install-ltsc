@@ -45,6 +45,153 @@ die()  { echo -e "\e[1;31m[ERROR]\e[0m $*" | tee -a "$LOG_FILE" >&2; exit 1; }
 
 exec > >(tee -a "$LOG_FILE") 2>&1
 
+# ---------------------------------------------------------------------------
+# Device helpers (live-medium detection, busy checks, partition verification)
+# ---------------------------------------------------------------------------
+resolve_boot_spec() {
+  local spec="${1:-}"
+  case "$spec" in
+    UUID=*) echo "/dev/disk/by-uuid/${spec#UUID=}" ;;
+    PARTUUID=*) echo "/dev/disk/by-partuuid/${spec#PARTUUID=}" ;;
+    LABEL=*) echo "/dev/disk/by-label/${spec#LABEL=}" ;;
+    PARTLABEL=*) echo "/dev/disk/by-partlabel/${spec#PARTLABEL=}" ;;
+    /dev/*) echo "$spec" ;;
+    *) return 1 ;;
+  esac
+}
+
+parent_disk_of() {
+  local dev="${1:-}" backing src parent
+  [[ -n "$dev" && -b "$dev" ]] || return 1
+  dev="$(readlink -f -- "$dev")"
+  if [[ "$dev" == /dev/loop* ]]; then
+    backing="$(losetup -n -O BACK-FILE "$dev" 2>/dev/null | head -n 1 || true)"
+    if [[ -n "$backing" ]]; then
+      src="$(findmnt -rn -o SOURCE -T "$backing" 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$src" && -b "$src" ]]; then
+        dev="$(readlink -f -- "$src")"
+      fi
+    fi
+  fi
+  [[ "$dev" == /dev/loop* ]] && return 1
+  if [[ "$(lsblk -dno TYPE "$dev" 2>/dev/null | head -n 1 || true)" == "disk" ]]; then
+    echo "$dev"
+    return 0
+  fi
+  parent="$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n 1 || true)"
+  [[ -n "$parent" ]] && { echo "/dev/$parent"; return 0; }
+  return 1
+}
+
+live_medium_disks() {
+  local token spec dev disk mp src
+  local -A seen=()
+  for token in $(cat /proc/cmdline 2>/dev/null || true); do
+    case "$token" in
+      archisodevice=*|img_dev=*|bootdevice=*|vtoydev=*)
+        spec="${token#*=}"
+        dev="$(resolve_boot_spec "$spec" 2>/dev/null || true)"
+        [[ -n "$dev" && -b "$dev" ]] || continue
+        disk="$(parent_disk_of "$dev" 2>/dev/null || true)"
+        if [[ -n "$disk" && -z "${seen[$disk]:-}" ]]; then
+          seen[$disk]=1
+          printf '%s\n' "$disk"
+        fi
+        ;;
+    esac
+  done
+  for mp in /run/archiso/bootmnt /run/archiso/copytoram /run/archiso/img_dev /run/ventoy /run/live/medium; do
+    [[ -e "$mp" ]] || continue
+    src="$(findmnt -rn -o SOURCE "$mp" 2>/dev/null | head -n 1 || true)"
+    [[ -n "$src" && -b "$src" ]] || continue
+    disk="$(parent_disk_of "$src" 2>/dev/null || true)"
+    if [[ -n "$disk" && -z "${seen[$disk]:-}" ]]; then
+      seen[$disk]=1
+      printf '%s\n' "$disk"
+    fi
+  done
+}
+
+target_partitions() {
+  lsblk -nrpo NAME "$1" 2>/dev/null | tail -n +2
+}
+
+target_mountpoints() {
+  lsblk -nrpo MOUNTPOINT "$1" 2>/dev/null |
+    sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' \
+        -e '/^$/d' -e '/^\[SWAP\]$/d' | sort -u
+}
+
+unmount_target_disk() {
+  local disk="$1" mp part
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] || continue
+    umount -R -- "$mp" 2>/dev/null || umount -- "$mp" 2>/dev/null ||
+      umount -l -- "$mp" 2>/dev/null || true
+  done < <(target_mountpoints "$disk")
+  while IFS= read -r part; do
+    [[ -n "$part" ]] || continue
+    swapoff "$part" 2>/dev/null || true
+    while IFS= read -r mp; do
+      [[ -n "$mp" ]] || continue
+      umount -R -- "$mp" 2>/dev/null || umount -- "$mp" 2>/dev/null ||
+        umount -l -- "$mp" 2>/dev/null || true
+    done < <(findmnt -rn -o TARGET -S "$part" 2>/dev/null || true)
+  done < <(target_partitions "$disk")
+  udevadm settle --timeout=10 2>/dev/null || true
+}
+
+target_disk_in_use() {
+  local disk="$1" mp part rel
+  while IFS= read -r mp; do
+    [[ -n "$mp" ]] && return 0
+  done < <(target_mountpoints "$disk")
+  rel="${disk##*/}"
+  if [[ -n "$(ls -A "/sys/class/block/$rel/holders" 2>/dev/null || true)" ]]; then
+    return 0
+  fi
+  while IFS= read -r part; do
+    [[ -n "$part" ]] || continue
+    rel="${part##*/}"
+    if [[ -r /proc/swaps ]] && grep -q "^/dev/${rel}[[:space:]]" /proc/swaps; then
+      return 0
+    fi
+    if [[ -n "$(ls -A "/sys/class/block/$rel/holders" 2>/dev/null || true)" ]]; then
+      return 0
+    fi
+  done < <(target_partitions "$disk")
+  return 1
+}
+
+partition_table_matches() {
+  local disk="$1" part rel num info expected_start expected_last expected_guid
+  local actual_start actual_size actual_guid
+  shift
+  for part in "$@"; do
+    [[ -b "$part" ]] || return 1
+    rel="${part##*/}"
+    num="${rel##*[!0-9]}"
+    [[ -n "$num" ]] || return 1
+    info="$(sgdisk -i "$num" "$disk" 2>/dev/null || true)"
+    expected_start="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*First sector: \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    expected_last="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*Last sector: \([0-9][0-9]*\).*/\1/p' | head -n 1)"
+    expected_guid="$(printf '%s\n' "$info" |
+      sed -n 's/^[[:space:]]*Partition unique GUID: \([0-9A-Fa-f-]*\).*/\1/p' | head -n 1)"
+    [[ -n "$expected_start" && -n "$expected_last" && -n "$expected_guid" ]] || return 1
+    actual_start="$(cat "/sys/class/block/$rel/start" 2>/dev/null || true)"
+    actual_size="$(cat "/sys/class/block/$rel/size" 2>/dev/null || true)"
+    actual_guid="$(lsblk -no PARTUUID "$part" 2>/dev/null | head -n 1 | tr 'A-F' 'a-f')"
+    expected_guid="$(printf '%s' "$expected_guid" | tr 'A-F' 'a-f')"
+    [[ -n "$actual_start" && -n "$actual_size" && -n "$actual_guid" ]] || return 1
+    (( actual_start == expected_start )) || return 1
+    (( actual_size == expected_last - expected_start + 1 )) || return 1
+    [[ "$actual_guid" == "$expected_guid" ]] || return 1
+  done
+  return 0
+}
+
 # --- Pre-flight checks ---
 [[ $EUID -eq 0 ]] || die "Please run as root."
 [[ -d "$PAYLOAD" ]] || die "Built-in payload is missing: $PAYLOAD"
@@ -86,6 +233,37 @@ else
   _root_bytes=$(blockdev --getsize64 "$ROOT_PART" 2>/dev/null || echo 0)
   (( _root_bytes >= 8 * 1024 * 1024 * 1024 )) || \
     die "Root partition is too small: at least 8 GiB is required."
+fi
+
+# Never allow the live installation medium to be destroyed.
+mapfile -t LIVE_DISKS < <(live_medium_disks)
+if [[ "$PART_MODE" == "auto" ]]; then
+  _target_real="$(readlink -f -- "$TARGET_DISK")"
+  for _live_disk in "${LIVE_DISKS[@]}"; do
+    if [[ "$(readlink -f -- "$_live_disk")" == "$_target_real" ]]; then
+      die "Refusing to install to $TARGET_DISK: it is the live installation medium. Select the internal disk instead."
+    fi
+  done
+  if lsblk -nrpo LABEL "$TARGET_DISK" 2>/dev/null | grep -qiE '^(ventoy|vtoyefi)$'; then
+    die "Refusing to install to $TARGET_DISK: it is a Ventoy USB disk. Select the internal disk instead."
+  fi
+  _target_rm="$(lsblk -dno RM "$TARGET_DISK" 2>/dev/null | head -n 1 || true)"
+  _target_tran="$(lsblk -dno TRAN "$TARGET_DISK" 2>/dev/null | head -n 1 || true)"
+  if [[ "$_target_rm" == "1" || "$_target_tran" == "usb" ]] &&
+     [[ "${NV_ALLOW_USB_TARGET:-0}" != "1" ]]; then
+    die "Refusing to install to removable/USB disk $TARGET_DISK (transport: ${_target_tran:-unknown}). Select the internal disk. To install to this disk intentionally, run the installer manually with NV_ALLOW_USB_TARGET=1."
+  fi
+else
+  for _part in "$ROOT_PART" "$EFI_PART" "${SWAP_PART:-}"; do
+    [[ -n "$_part" ]] || continue
+    _part_disk="$(parent_disk_of "$_part" 2>/dev/null || true)"
+    [[ -n "$_part_disk" ]] || continue
+    for _live_disk in "${LIVE_DISKS[@]}"; do
+      if [[ "$(readlink -f -- "$_live_disk")" == "$(readlink -f -- "$_part_disk")" ]]; then
+        die "Refusing to use $_part: it belongs to the live installation medium disk ($_live_disk)."
+      fi
+    done
+  done
 fi
 
 # Prompt for passwords when they were not provided via the environment.
@@ -180,14 +358,23 @@ check_and_connect_network() {
 check_and_connect_network
 
 # --- Partitioning & formatting ---
+# The live desktop's automounter can remount a partition right after the
+# installer unmounts it.  Stop it so the target really stays free.
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl stop udisks2.service 2>/dev/null || true
+  systemctl mask --runtime udisks2.service 2>/dev/null || true
+fi
 log "Preparing partitions and filesystems..."
 # If the installer was retried in the same Live session, detach whatever was
 # left mounted under /mnt before touching the target partitions.
 umount -R /mnt 2>/dev/null || true
 if [[ "$PART_MODE" == "auto" ]]; then
   log "Erasing and partitioning $TARGET_DISK..."
-  umount "${TARGET_DISK}"* 2>/dev/null || true
+  unmount_target_disk "$TARGET_DISK"
   swapoff -a 2>/dev/null || true
+  if target_disk_in_use "$TARGET_DISK"; then
+    die "Target disk $TARGET_DISK is still in use after unmounting: $(target_mountpoints "$TARGET_DISK" | tr '\n' ' '). Close anything using it and retry."
+  fi
   wipefs -a "$TARGET_DISK" 2>/dev/null || true
   dd if=/dev/zero of="$TARGET_DISK" bs=1M count=10 conv=fsync status=none
   sync
@@ -205,10 +392,52 @@ if [[ "$PART_MODE" == "auto" ]]; then
   sgdisk -n 1:0:+512M -t 1:ef00 -c 1:"EFI" "$TARGET_DISK"
   sgdisk -n 2:0:+4G   -t 2:8200 -c 2:"SWAP" "$TARGET_DISK"
   sgdisk -n 3:0:0     -t 3:8300 -c 3:"ROOT" "$TARGET_DISK"
+  sync
+  udevadm settle --timeout=10 2>/dev/null || true
   partprobe "$TARGET_DISK" 2>/dev/null || true
-  sleep 3
+  if command -v blockdev >/dev/null 2>&1; then
+    blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
+  fi
+  udevadm settle --timeout=10 2>/dev/null || true
 
-  mkfs.fat -F32 -n EFI "$EFI_PART"
+  # Wait until the kernel/udev expose the exact partitions written to the GPT.
+  # Without this check a busy disk keeps the old /dev/sdX1 node alive and
+  # mkfs.fat fails with "Device or resource busy".
+  _pt_ok=0
+  for _attempt in {1..20}; do
+    if target_disk_in_use "$TARGET_DISK"; then
+      unmount_target_disk "$TARGET_DISK"
+    fi
+    if partition_table_matches "$TARGET_DISK" "$EFI_PART" "$SWAP_PART" "$ROOT_PART"; then
+      _pt_ok=1
+      break
+    fi
+    if (( _attempt % 4 == 0 )); then
+      partprobe "$TARGET_DISK" 2>/dev/null || true
+      if command -v blockdev >/dev/null 2>&1; then
+        blockdev --rereadpt "$TARGET_DISK" 2>/dev/null || true
+      fi
+      udevadm settle --timeout=10 2>/dev/null || true
+    fi
+    sleep 0.5
+  done
+  if (( _pt_ok == 0 )); then
+    die "The kernel did not accept the new partition table for $TARGET_DISK (a partition is probably still in use). Run 'lsblk -o NAME,SIZE,MODEL,MOUNTPOINTS' to check the disk, then retry."
+  fi
+
+  _efi_ok=0
+  for _attempt in {1..10}; do
+    if mkfs.fat -F32 -n EFI "$EFI_PART"; then
+      _efi_ok=1
+      break
+    fi
+    unmount_target_disk "$TARGET_DISK"
+    sleep 1
+  done
+  if (( _efi_ok == 0 )); then
+    die "Could not format $EFI_PART (device busy). Make sure the target disk is the internal disk, not the live USB, and that no process is using it."
+  fi
+
 else
   log "Using existing partitions; the EFI partition is kept as-is."
   for _p in "$ROOT_PART" "$SWAP_PART" "$EFI_PART"; do

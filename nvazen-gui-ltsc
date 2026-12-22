@@ -12,6 +12,7 @@
 
 import json
 import os
+import re
 import subprocess
 import sys
 
@@ -1033,6 +1034,93 @@ class InstallerWindow(QMainWindow):
     # ------------------------------------------------------------------
     # 磁盘 / 配置 / 确认 / 安装
     # ------------------------------------------------------------------
+    @staticmethod
+    def _disk_of_device(device: str) -> str:
+        """Return the parent disk device for a block device or loop device."""
+        try:
+            real = os.path.realpath(device)
+            if not os.path.exists(real):
+                return ""
+            if real.startswith("/dev/loop"):
+                out = subprocess.run(
+                    ["losetup", "-n", "-O", "BACK-FILE", real],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.strip().splitlines()
+                backing = out[0] if out else ""
+                if not backing:
+                    return ""
+                mounts = subprocess.run(
+                    ["findmnt", "-rn", "-o", "SOURCE", "-T", backing],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.strip().splitlines()
+                if not mounts:
+                    return ""
+                real = mounts[0].strip()
+            parent = subprocess.run(
+                ["lsblk", "-no", "PKNAME", real],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip().splitlines()
+            if parent:
+                return f"/dev/{parent[0].strip()}"
+            kind = subprocess.run(
+                ["lsblk", "-dno", "TYPE", real],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            return real if kind == "disk" else ""
+        except Exception:
+            return ""
+
+    @classmethod
+    def _live_medium_disks(cls) -> set[str]:
+        """Disks that currently host the live installation medium."""
+        disks: set[str] = set()
+        try:
+            with open("/proc/cmdline", encoding="utf-8") as handle:
+                tokens = handle.read().split()
+        except OSError:
+            tokens = []
+        for token in tokens:
+            for prefix in ("archisodevice=", "img_dev=", "bootdevice=", "vtoydev="):
+                if not token.startswith(prefix):
+                    continue
+                spec = token[len(prefix):]
+                if spec.startswith("UUID="):
+                    dev = "/dev/disk/by-uuid/" + spec[5:]
+                elif spec.startswith("PARTUUID="):
+                    dev = "/dev/disk/by-partuuid/" + spec[9:]
+                elif spec.startswith("LABEL="):
+                    dev = "/dev/disk/by-label/" + spec[6:]
+                elif spec.startswith("PARTLABEL="):
+                    dev = "/dev/disk/by-partlabel/" + spec[10:]
+                else:
+                    dev = spec
+                disk = cls._disk_of_device(dev)
+                if disk:
+                    disks.add(disk)
+        for mountpoint in (
+            "/run/archiso/bootmnt",
+            "/run/archiso/copytoram",
+            "/run/archiso/img_dev",
+            "/run/ventoy",
+            "/run/live/medium",
+        ):
+            if not os.path.exists(mountpoint):
+                continue
+            try:
+                source = subprocess.run(
+                    ["findmnt", "-rn", "-o", "SOURCE", mountpoint],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout
+            except Exception:
+                continue
+            for line in source.splitlines():
+                value = line.strip()
+                if value.startswith("/dev/"):
+                    disk = cls._disk_of_device(value)
+                    if disk:
+                        disks.add(disk)
+        return disks
+
     def _reload_disks(self):
         for c in self.disk_cards:
             self.disk_grid.removeWidget(c)
@@ -1047,6 +1135,7 @@ class InstallerWindow(QMainWindow):
             ).stdout
         except Exception:
             out = ""
+        live_disks = self._live_medium_disks()
         disks = []
         for line in out.splitlines():
             parts = line.split(None, 2)
@@ -1059,6 +1148,28 @@ class InstallerWindow(QMainWindow):
                 if "p" in base and base[-1].isdigit():
                     continue
             elif base[-1].isdigit():
+                continue
+            if device in live_disks:
+                continue
+            try:
+                labels = subprocess.run(
+                    ["lsblk", "-nrpo", "LABEL", device],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout
+            except Exception:
+                labels = ""
+            if any(label.strip().lower() in {"ventoy", "vtoyefi"} for label in labels.splitlines()):
+                continue
+            try:
+                attrs = subprocess.run(
+                    ["lsblk", "-dno", "RM,TRAN", device],
+                    capture_output=True, text=True, timeout=5,
+                ).stdout.split()
+            except Exception:
+                attrs = []
+            removable = attrs[0] if attrs else "0"
+            transport = attrs[1] if len(attrs) > 1 else ""
+            if removable == "1" or transport == "usb":
                 continue
             disks.append((device, size, model))
 
@@ -1397,6 +1508,7 @@ class InstallerWindow(QMainWindow):
         if self.proc is None:
             return
         data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
+        data = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", data)
         self.log_view.appendPlainText(data.rstrip())
 
     def _on_finished(self, code: int, _status):

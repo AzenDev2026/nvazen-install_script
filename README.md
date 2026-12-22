@@ -175,7 +175,8 @@ normal desktop is not supported: it partitions and formats the selected disk.
 
 The live environment must provide: `bash`, `sgdisk`, `wipefs`, `partprobe`,
 `mkfs.fat`, `mkfs.ext4` / `mkfs.btrfs`, `mkswap`, `pacstrap`, `genfstab`,
-`arch-chroot`, `grub-install`, `grub-mkconfig`, `curl`, `ping`, and `nmcli`.
+`arch-chroot`, `grub-install`, `grub-mkconfig`, `curl`, `ping`, `nmcli`,
+`lsblk`, `findmnt`, `udevadm`, `blockdev`, and `losetup`.
 The GUI additionally needs Python 3 and PyQt6.
 
 ### Expected payload layout
@@ -220,6 +221,7 @@ it prompts for the password interactively.
 | Variable | Default | Description |
 | --- | --- | --- |
 | `NV_TARGET_DISK` | *(required in auto mode)* | Block device to erase and install to, e.g. `/dev/sda` or `/dev/nvme0n1`. |
+| `NV_ALLOW_USB_TARGET` | `0` | Set to `1` only when intentionally installing to a removable/USB disk; the installer refuses those targets by default. |
 | `NV_KERNEL` | `linux-lts` | `linux` or `linux-lts` (LTSC). |
 | `NV_PART_MODE` | `auto` | `auto` (erase disk) or `manual` (use existing partitions). |
 | `NV_ROOT_PART` | *(manual mode)* | Existing partition to format and use as `/`. |
@@ -264,6 +266,19 @@ manual mode it formats the selected root partition and the optional swap
 partition; the EFI partition and all other partitions are preserved. Double-check
 the device names in the GUI or environment variables — there is no undo. NVazen
 currently supports UEFI boot only.
+
+Additional guards:
+
+- The installer detects the live boot medium from the kernel command line and
+  `/run/archiso` mounts and refuses to install to that disk.
+- Removable/USB disks are refused in automatic mode (override with
+  `NV_ALLOW_USB_TARGET=1`); the GUI hides live and USB disks from the disk list.
+- Before erasing, the live desktop's automounter (`udisks2`) is stopped, target
+  partitions are unmounted, and the installer aborts if the disk is still in
+  use. After partitioning it waits for the kernel/udev partition table to match
+  the new GPT entries and retries `mkfs.fat` if a partition briefly appears
+  busy. This avoids the old `mkfs.fat: unable to open /dev/sdX1: Device or
+  resource busy` failure.
 
 ## Related repositories
 
